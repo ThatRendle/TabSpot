@@ -1,13 +1,32 @@
 schema: spec-driven
 
-# Project context (optional)
-# This is shown to AI when creating artifacts.
-# Add your tech stack, conventions, style guides, domain knowledge, etc.
-# Example:
-#   context: |
-#     Tech stack: TypeScript, React, Node.js
-#     We use conventional commits
-#     Domain: e-commerce platform
+context: |
+  TabSpot plays a Spotify recording in time with an interactive tab on Ultimate Guitar Pro,
+  replacing UG's synth playback, so bass parts can be learned against the real record without
+  giving up UG Pro's official, staff-maintained tabs. Built for one person on one machine.
+
+  Domain vocabulary:
+  - "tab" means a UG Pro interactive tab page, never a browser tab (say "browser tab" for that)
+  - "the record"/"the recording" is the paired Spotify track
+  - "alignment" is the mapping from a position in the tab to a position in the recording:
+    spotify_time = ug_time * rate + offset
+  - "key offset" is a per-song transposition in semitones; distinct from instrument tuning,
+    which is out of scope
+
+  Tech stack: TypeScript, WXT (Vite underneath), Manifest V3 Chromium extension, no UI framework,
+  chrome.storage.local for persistence.
+
+  Binding decisions live in docs/adrs/ (ADR-0001 platform, ADR-0002 Spotify control model,
+  ADR-0003 language and tooling) and in each change's design.md "## Decisions". Do not revisit
+  them without an explicit decision to do so.
+
+  Standing constraints:
+  - TabSpot does not process audio itself; pitch shifting is performed by a separate extension
+    operating on the Spotify web player tab (ADR-0002)
+  - No DRM circumvention. chrome.tabCapture is the supported path if audio access is ever needed
+  - All Ultimate Guitar interaction stays confined to one interop module, because UG's player is
+    proprietary, undocumented, and can change without notice
+  - An unlinked tab must leave UG's behaviour completely untouched
 
 # Per-artifact rules (optional)
 # Add custom rules for specific artifacts.
