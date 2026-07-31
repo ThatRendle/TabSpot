@@ -3,7 +3,7 @@
 Throwaway code. The goal is knowledge, not a foundation. Nothing here survives into the extension.
 If group 1 cannot be completed, stop and revisit `design.md` — TabSpot needs a different shape.
 
-- [ ] 1.1 Load a minimal unpacked MV3 extension into a UG Pro tab page and confirm a content script
+- [x] 1.1 Load a minimal unpacked MV3 extension into a UG Pro tab page and confirm a content script
       can reach the page's own JavaScript context
 - [ ] 1.2 Determine whether UG Pro's player exposes play and stop events, by any means (page objects,
       DOM mutation, or otherwise) — record what was found and how

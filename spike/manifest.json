@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "TabSpot Spike — Page Context Probe (1A)",
+  "version": "0.0.1",
+  "description": "Throwaway spike for openspec change add-spotify-playalong, block 1A (task 1.1). Observes only: proves whether a content script can reach tabs.ultimate-guitar.com's own JS context, via two independent paths (world:MAIN vs an injected <script src>). Not part of the shipped extension.",
+  "minimum_chrome_version": "111",
+  "content_scripts": [
+    {
+      "matches": ["https://tabs.ultimate-guitar.com/*"],
+      "js": ["main-world-probe.js"],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://tabs.ultimate-guitar.com/*"],
+      "js": ["isolated-injector.js"],
+      "world": "ISOLATED",
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["injected-script-probe.js"],
+      "matches": ["https://tabs.ultimate-guitar.com/*"]
+    }
+  ]
+}
