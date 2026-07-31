@@ -5,12 +5,12 @@ If group 1 cannot be completed, stop and revisit `design.md` — TabSpot needs a
 
 - [x] 1.1 Load a minimal unpacked MV3 extension into a UG Pro tab page and confirm a content script
       can reach the page's own JavaScript context
-- [ ] 1.2 Determine whether UG Pro's player exposes play and stop events, by any means (page objects,
+- [x] 1.2 Determine whether UG Pro's player exposes play and stop events, by any means (page objects,
       DOM mutation, or otherwise) — record what was found and how
-- [ ] 1.3 Determine whether the player exposes a current position, and whether it is expressed as
+- [x] 1.3 Determine whether the player exposes a current position, and whether it is expressed as
       elapsed time or as a bar/beat location (decides `design.md` decision 7)
-- [ ] 1.4 Determine whether UG's synth output can be silenced without silencing the page entirely
-- [ ] 1.5 Determine whether the tab's tempo data is reachable, as the fallback for 1.3
+- [x] 1.4 Determine whether UG's synth output can be silenced without silencing the page entirely
+- [x] 1.5 Determine whether the tab's tempo data is reachable, as the fallback for 1.3
 - [ ] 1.6 Measure Spotify seek precision via the Web API `/me/player/seek`, and separately test
       whether the web player exposes a media element whose `currentTime` can be set (decides
       `design.md` decision 6) — record the latency and variance of each
