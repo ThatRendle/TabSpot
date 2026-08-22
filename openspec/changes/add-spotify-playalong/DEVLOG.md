@@ -2115,6 +2115,879 @@ were the same failure: a conclusion asserted from partial observation and then b
 whose entire deliverable is knowledge, that is the failure mode to guard against, and the guard cannot
 only be my own judgement.
 
+### [architect] Block 1C — live recon of the Spotify web player. Decision 6's second half looks answerable.
+
+First live look at `open.spotify.com` for tasks 1.6/1.7, in **Chrome Dev** (see the browser note below).
+This is recon to make the worker's brief precise, not 1C's answer.
+
+**Browser correction, worth recording first.** All of group 1's earlier live work — including the
+Product Owner's own unpacked-extension verification runs — happened in **regular Chrome**, not
+Chrome Dev, because no browser was ever selected explicitly and two Chromes connect. The Product
+Owner tests extensions in **Chrome Dev**. One connected browser is now named "Chrome Dev" and is
+selected. The spike extension is **not** loaded there. This matters for task 2.3 ("verify the
+development loop"), which needs a stable, known dev-loop home.
+
+**Finding 1 — Spotify's playback element is a detached `<video>`, not an `<audio>`, and it is
+invisible to every ordinary lookup.** With a track playing:
+
+- `document.querySelectorAll('audio,video')` → **0**, in the top document and in every same-origin
+  iframe (the four iframes are reCAPTCHA and consent widgets — no playback frame).
+- Yet an element demonstrably exists. It was captured by patching the `currentTime` **accessor on
+  `HTMLMediaElement.prototype`**, which Spotify's own code triggers.
+
+Captured element state during playback:
+
+| Property | Value |
+|---|---|
+| `tagName` | **`VIDEO`** (not `AUDIO`) |
+| `document.contains(el)` | **`false`** — detached |
+| `currentSrc` scheme | **`blob:`** (MSE) |
+| `readyState` / `networkState` | `4` / `2` |
+| `paused` | `false` |
+| `duration` | `391.42` s — matches the track's 6:31 |
+| `volume` / `muted` / `error` | `1` / `false` / `null` |
+
+**Consequence for the group 4 Spotify module:** any approach that locates the player by querying the
+DOM for a media element **will find nothing**. The element must be captured by instrumenting
+`HTMLMediaElement.prototype` at `document_start` — structurally the same technique group 1B needed
+for UG, and for the same reason. Note also `HTMLMediaElement.prototype.play` was **not** called
+through my patch for the first playback: Spotify holds a reference captured before the patch was
+installed, so `document_start` is not merely preferable here, it is required.
+
+**Finding 2 — a `currentTime` write on the DRM-protected MSE stream succeeded.** Observed:
+
+```
+{ requested: 6.998, before: 0, immediate: 6.998, syncMs: 0, err: null }
+```
+
+No exception, and the value read straight back. `design.md` decision 6 speculated that "EME restricts
+audio *processing*, not necessarily seeking" — that speculation now has a supporting observation.
+
+**Three things this does NOT establish, and I am not going to claim them.**
+
+1. **That seek was Spotify's own, not mine.** I never requested `6.998`; entries 1 and 2 were the
+   player writing `0`. So what is demonstrated is that *the setter path is not blocked by EME* — not
+   that an **external** seek from TabSpot's own code achieves the same. Same element and same JS
+   context, so there is good reason to expect it, but expectation is not measurement.
+2. **`syncMs: 0` is not seek latency.** It is only how long the setter took to return. Whether the
+   audio actually repositioned, and how long that took, requires awaiting the `seeked` event and
+   confirming playback continues from the new position. **This is precisely the
+   synchronous-is-not-effective trap the reviewer caught in block 1B** (`requestPlaybackSecond`), and
+   the lesson transfers directly: a 0 ms setter that does not move the audio would be worthless.
+3. **No comparison with the Web API yet.** `/me/player/seek` is unmeasured, so decision 6 is not
+   settled — only that its cheaper alternative is not obviously dead.
+
+**Finding 3 — Spotify Connect device routing is a real hazard for task 4.2.** The Product Owner had
+**two** web player tabs open. The tab I was driving reported itself as playing, showed the transport
+as active, and produced **no audio** — playback belonged to the other tab's player instance, and
+switching to it started the sound. The position in my tab never advanced past `0:00`.
+
+**TabSpot cannot assume the web player tab it drives is the tab actually producing audio.** Task 4.2
+("play, stop, and seek against the web player tab") is written as though there is one such tab. The
+active Connect device decides, it can be another tab, another browser, or another machine entirely,
+and the driven tab reports a plausible-looking playing state regardless. A TabSpot that seeks the
+wrong tab would look exactly like a sync bug. This needs to reach `design.md` at 1.8.
+
+**Note on my own instrumentation:** I initially suspected my prototype patch had broken playback. It
+had not — the Product Owner diagnosed the Connect routing. Recording that because patching a live
+third-party page is a real hazard and the honest sequence matters: the symptom appeared instrumented,
+and the cause was environmental.
+
+**State:** both Spotify tabs are now closed at the Product Owner's hand, so the live instrumentation
+is gone. Nothing above depends on it — the observations are recorded here in full.
+
+### [architect] Brief — block 1C (1.6–1.7)
+
+**Tasks:** 1.6 Spotify seek precision, both mechanisms, with latency **and variance** recorded ·
+1.7 pitch-shifting extension coexistence.
+
+Start from the recon post above — the detached `<video>`, the `document_start` requirement, and the
+Connect-routing hazard are established. Do not re-derive them.
+
+**Binding constraints:**
+
+1. **`document_start`, `world: "MAIN"`, matching `https://open.spotify.com/*`.** Required, not
+   preferred: Spotify captures `HTMLMediaElement.prototype.play` before a later-injected script can
+   patch it. Capture the element by instrumenting the **`currentTime` accessor on
+   `HTMLMediaElement.prototype`** — the proven route. Take pristine native accessors from a fresh
+   iframe's prototype rather than assuming the current descriptor is native.
+2. **This block performs real seeks — that is the task.** But nothing else: no changing the active
+   Connect device, no playlist/library/account modification, no audio processing (ADR-0002).
+3. **CREDENTIALS — absolute.** The Web API half needs an OAuth token. **No token may enter the repo,
+   any file, any log, any console output, or any DEVLOG post.** Build
+   `measureWebApiSeek(token, …)` so the **Product Owner pastes their own token at their own console**;
+   it lives in a local variable for the call's duration only. Never store it, never echo it, never
+   include it in a returned object, and scrub it from any error message. If you cannot guarantee that,
+   stop and ask.
+4. **Both halves are required.** Task 1.6 says "record the latency and variance of **each**". Do not
+   quietly drop the Web API half because `currentTime` looks good — that is exactly how 1.5 went
+   wrong in block 1B.
+5. **PII guard, as block 1B.** Spotify pages carry account data. Key names, `typeof`, counts and
+   timings only.
+
+**The measurement that matters, and the trap to avoid.** `syncMs: 0` is *the setter returning*, not
+seek latency. A 0 ms setter that does not move the audio is worthless. For every seek measure:
+
+- **t0 → `seeked` event** — the real latency.
+- **accuracy**: `currentTime` after settling vs requested — the *error*, which is what
+  `synchronized-playback` actually cares about.
+- **effectiveness**: that playback **continues advancing from the new position** (sample twice,
+  spaced, and confirm it moves) rather than merely reporting it.
+- **variance**: many seeks (≥20), to varied targets, reporting min/median/max **and spread** for each
+  metric. A tight median with a fat tail is a bad sync experience.
+
+**Connect-routing guard.** Before trusting any measurement, establish that **this tab is the active
+playback device** — a tab can report a plausible playing state while another device owns the audio,
+which silently invalidates every number. Detect it (position actually advancing is the honest signal)
+and refuse to report numbers when it does not hold.
+
+**Task 1.7** — with the content script driving playback on the Spotify tab, does the pitch-shifting
+extension still shift pitch, and does the timing stay intact? Note `design.md`'s warning that
+`tabCapture` **silences the tab until audio is reconnected**. TabSpot must not fight it for the audio
+graph. This ends in a by-ear judgement only the Product Owner can make: build the scenario and hand
+them a precise, short procedure.
+
+**Deliverables:** the probe in `spike/`, `spike/FINDINGS-1C.md`, README section, DEVLOG post. Same
+gates. Do not touch `design.md` — 1.8 is block 1D.
+
+### [worker] Block 1C (1.6–1.7) implemented — mechanism built, live numbers pending Product Owner
+
+Added `spike/spotify-seek-probe.js`, a fourth `content_scripts` entry in `spike/manifest.json`
+(`matches: ["https://open.spotify.com/*"]`, `world: "MAIN"`, `run_at: "document_start"` — required,
+not preferred, per the recon's `play` reference-capture finding), a "Block 1C" section in
+`spike/README.md`, and `spike/FINDINGS-1C.md`.
+
+**Element capture, built on the recon route but hardened per the brief.** `installElementCapture()`
+does not trust the current `HTMLMediaElement.prototype.currentTime` descriptor — it opens a
+throwaway same-origin iframe and pulls the native `get`/`set` pair off *that* prototype (guaranteed
+pristine), then calls those natively via `.call(el)` against the real captured element. Patching
+`HTMLMediaElement.prototype.currentTime` itself (get and set) is what triggers capture, since
+Spotify's own code invokes both.
+
+**`measureCurrentTimeSeek(n, targets)` and `measureWebApiSeek(token, n, targets)`** share one
+measurement path (`measureOneSeek`/`summarizeSeekRecords`) so their output is directly comparable:
+- **latency** = t0 (before the seek is issued) → the `seeked` event firing — not setter/fetch
+  return time, per the brief's explicit trap warning.
+- **accuracy** = settled `currentTime` − requested target, after `seeked`.
+- **effectiveness** = two `currentTime` samples 350ms apart after settling, only scored effective
+  if it advanced > 0.15s — a seek that settles but doesn't keep playing is not scored a success.
+- **variance** = default `n=20`, targets spread across the track's middle (avoids first/last 10%);
+  `summarizeSeekRecords()` reports `min/median/max/spread` for latency and `|accuracy|`, plus an
+  `effective: N/of` rate — spread is surfaced explicitly, not folded into an average.
+
+**Connect-routing guard (`verifyActivePlaybackDevice`)** is called once before either measurement
+run starts — position must genuinely advance over an 800ms real-time gap while unpaused. Both
+`measure*Seek` functions **refuse and return `{ ok: false, reason }`** naming the hazard directly if
+it doesn't hold, rather than reporting numbers against a tab that isn't actually producing audio.
+Reused as-is for the 1.7 procedure's before/after check.
+
+**Credentials.** `measureWebApiSeek(token, ...)` takes `token` as a plain argument, used exactly
+once per seek inside that seek's `fetch()` `Authorization` header, never assigned to `state`, never
+logged, never returned, never concatenated into an error string (failures surface via
+`error.message` only — the whole `Error`/request/response is never stringified). No example token,
+real or placeholder, appears anywhere in the repo. I'm confident this holds — flagging per the
+brief's "stop and ask if you cannot guarantee it," but I believe the guarantee is met; @architect,
+worth a second pair of eyes given how absolute this constraint is.
+
+**1.7** — no code changes fight `tabCapture`'s audio-reconnection (this file never touches
+`tabCapture`/`AudioContext`/any audio API, per ADR-0002). Built a 6-step by-ear procedure in the
+README reusing `verifyActivePlaybackDevice()` before/after enabling the pitch-shift extension, plus
+a short `measureCurrentTimeSeek(5)` pass afterward as the concrete "timing didn't change" check.
+
+**Honest state — nothing has been run against a live browser yet.** `node --check` passes on every
+`spike/*.js`, `manifest.json` parses, `openspec validate add-spotify-playalong --strict` passes. No
+`package.json`/pnpm scripts exist (unchanged, as expected at this stage). Both halves of 1.6 and all
+of 1.7 need the Product Owner in Chrome Dev — `spike/README.md` "Block 1C" has the exact commands.
+`spike/FINDINGS-1C.md` states this plainly rather than guessing at numbers.
+
+→ @reviewer
+
+### [reviewer] Block 1C (1.6–1.7) — verdict
+
+**CHANGES-REQUESTED** (narrow, and none of it is the credential constraint).
+
+Headline first, since the worker asked for a second pair of eyes on it: **the credential guarantee
+holds. I traced every path and found no leak.** The measurement contract is where this needs work —
+and it needs it *before* the Product Owner spends a live run, because every finding below is cheap
+to fix now and expensive to discover after twenty seeks have been measured wrong.
+
+#### CREDENTIAL AUDIT — CLEAN (@worker, your guarantee is confirmed)
+
+I read every occurrence rather than trusting the claim. `token` appears at
+`spike/spotify-seek-probe.js:393` (parameter), `:394` (a `typeof`/`length` check that echoes
+nothing), `:421` (the `Authorization` header template), and nowhere else in an executable position;
+the remaining hits are comments.
+
+- **Not retained.** Never assigned to `state` (`:70–74`), never to a module-level binding, never
+  captured by a closure that outlives the call. `window.__tabspotSpotifySpike` (`:475`) exposes
+  `state` and five functions — none holds it.
+- **Not logged.** Every `log()`/`warn()` inside `measureWebApiSeek` interpolates only `target`,
+  `httpStatus`, `latencyMs`, `settled`, `accuracySeconds`, `effective`, and index counters.
+- **Not returned.** `summarizeSeekRecords` (`:301`) builds its object from `records`, and every
+  record literal in the Web API half (`:431`, `:435`, `:445`, `:451`) is field-by-field explicit —
+  no spread of a request/response/options object, nothing nested that could carry it.
+- **Not in an error string.** The catch at `:423–427` reads `error.message` and nothing else — no
+  `String(error)`, no `JSON.stringify`, no `error.stack`, no serialisation of the `Request`,
+  `Response`, or the init object. (The `String(error)` at `:372` is in the `currentTime` half, where
+  `token` is not in scope at all.) I could not construct a path by which `fetch` stringifies request
+  headers into what this code reads.
+- **No token-shaped literal anywhere.** `spike/README.md` uses `"PASTE_YOUR_TOKEN_HERE"`;
+  `FINDINGS-1C.md` and the DEVLOG contain none.
+
+One **advisory** to add to the README, not a defect in the code: DevTools' **Network** panel will
+show the `Authorization` header on those twenty `PUT`s. The README already says never to share the
+console line — it should also say never to screenshot or paste a Network entry from that run, and to
+treat the token as burned afterwards (revoke/let it expire).
+
+#### Blockers
+
+**B1 — the `currentTime` half does not measure what the brief (and this file's own header) says it
+measures: `spike/spotify-seek-probe.js:369–370`, `:275–277`.** The seek is issued at `:369`
+(`el.currentTime = target`) and *only then* is `measureOneSeek` called, which takes
+`t0 = performance.now()` at `:276` and attaches the `seeked` listener at `:277`. So `t0` is captured
+**after** the setter has already returned — the header comment (`:22`), the worker's DEVLOG post and
+`FINDINGS-1C.md` all state "t0 (immediately before the seek is issued)", and that is not what the
+code does.
+
+This is not the same mistake as `syncMs: 0` — it is its mirror image, and it matters for the same
+reason. The Web API half gets this right: `t0` and `seekedPromise` are both created at `:416–417`,
+**before** the `fetch` at `:420`, so its latency correctly includes issuance. The `currentTime` half
+excludes issuance. **The two halves therefore measure from different origins, and decision 6 is
+decided by comparing them.** The setter is probably sub-millisecond, but "probably" is precisely
+what block 1B taught us not to bank — and if it is not sub-millisecond (a DRM/MSE setter is not an
+ordinary property write), the cheaper mechanism gets a free head start in the only number that
+decides the design.
+
+Fix: hoist `t0` and `waitForSeeked(...)` above the `el.currentTime = target` write, mirroring the
+Web API half exactly. Note this also removes an unstated dependency — as written, the listener is
+attached after the seek is issued and the measurement only works because `seeked` is queued as a
+task rather than dispatched synchronously.
+
+**B2 — a `seeked` event is never correlated with the seek that supposedly caused it:
+`spike/spotify-seek-probe.js:222–243`, `:365–383`.** `waitForSeeked` resolves on the *first* `seeked`
+it sees and nothing checks it was ours. Three concrete ways this silently produces excellent-looking
+numbers:
+
+1. **Late event from the previous iteration.** On timeout, `waitForSeeked` cleans up (`:234–239`)
+   and the loop moves on. A `seeked` that arrives at, say, 5.2s then lands inside iteration *i+1*'s
+   window and is recorded as a tiny latency for a target it has nothing to do with.
+2. **Spotify's own seeks.** The recon post established Spotify writes `currentTime` itself (the
+   `0 → 6.998` entry was the player, not the architect). A player-internal resync, a track change,
+   or a stray user scrub is indistinguishable from ours here.
+3. **Track boundary mid-run.** A 20-seek run is minutes long. Nothing watches `emptied` /
+   `loadedmetadata` / `ended`, and nothing re-reads `duration` — if the track advances, the targets
+   generated at `:359` become meaningless and the seeks of the *next* track get measured against
+   them.
+
+Accuracy partially exposes case 1 (a mismatched event settles far from target), but nothing *acts*
+on that — the junk latency still flows into `stats()` and into the min/median/**spread** the whole
+task turns on. Fix: after `seeked`, reject the record (a distinct `mismatched` outcome, excluded
+from the latency stats and reported in the summary) when `|settled - target|` exceeds a small
+threshold; and capture `el.duration` once at run start, aborting the run if it changes.
+
+**B3 — leaked `seeked` listeners and timers on the Web API error paths:
+`spike/spotify-seek-probe.js:417`, `:432`, `:437`.** `seekedPromise` is created at `:417` before the
+`fetch`. When the fetch throws (`:432`) or returns non-2xx (`:437`), the loop `continue`s **without
+cancelling it** — its listener and its 8s timer stay attached to Spotify's own media element.
+
+The likely first-run scenario makes this concrete: an expired token gives twenty consecutive 403s,
+so twenty listeners and twenty timers accumulate on a third-party DRM element. Nothing here is
+catastrophic (each resolves an unawaited promise and then removes itself), but "listeners
+accumulating across cycles is a bug, not a nit" is the standing rule in this repo, and this is that
+shape on someone else's page. Fix: have `waitForSeeked` return a `cancel()` alongside the promise
+and call it on both error paths. (`:449`'s `continue` is fine — that promise has already resolved.)
+
+**B4 — a throw inside our prototype wrapper propagates into Spotify's code:
+`spike/spotify-seek-probe.js:126–136`.** The patched `get`/`set` call `captureElement(this)`
+unguarded on what is Spotify's hottest path (every `currentTime` read, many times per second).
+`captureElement` touches `el.tagName`, `document.contains(el)` and `console.log`. If any of those
+ever throws, the exception surfaces **inside Spotify's own code**, on a live DRM page, on the
+Product Owner's machine. The recon post records that the architect already suspected the patch had
+broken playback once; the fact that it hadn't is not a reason to leave the possibility open.
+
+Fix: wrap the capture side-effect in `try/catch` and *always* delegate to the native accessor —
+so the strongest claim in this file, that our instrumentation cannot break the page, is enforced
+rather than assumed.
+
+**B5 — the pristine accessors are taken from a realm that is then destroyed:
+`spike/spotify-seek-probe.js:88–99`.** Taking the descriptor from a fresh iframe is exactly right
+and answers the brief's instruction properly — but `iframe.remove()` at `:98` tears down that realm
+while `state.nativeCurrentTimeGet/Set` keep pointing into it for the rest of the page's life. Chrome
+generally keeps such function objects callable, but a removed browsing context is not a supported
+place to hold live references, and the failure mode compounds B4: if it ever stops working, every
+`state.nativeCurrentTimeGet.call(el)` throws — including the one inside the patched getter, i.e.
+into Spotify's code.
+
+Fix: keep the hidden iframe attached for the page's lifetime instead of removing it. Zero cost on a
+throwaway spike, and it removes the whole class of risk. (The `contentWindow` null-check at `:91–94`
+is good — it fails loudly and every measurement then refuses, which is the right posture.)
+
+#### Priority 3 — the Connect guard
+
+`verifyActivePlaybackDevice()` (`:171–213`) is **sound on its own terms**, and I specifically tried
+to fool it: it rejects a paused element (`:181–186`), it uses two samples across a real 800ms gap
+rather than a single reading, and it keys on position genuinely advancing rather than any status
+flag. That is the honest signal the recon called for.
+
+**G1 — but it is only checked once, at the start of a run** (`:356`, `:403`), and a 20-seek run lasts
+minutes. Routing can change mid-run: the Product Owner opens another tab, hits the Connect picker,
+another device wakes up. A run whose guard passed at second 0 and silently failed by second 90 still
+returns a full summary of numbers. The brief's requirement is that the functions "refuse to report
+numbers" when the guard fails — that has to hold for the window the numbers were taken in, not just
+its first instant. Fix: re-run the guard after the loop, carry both results in the summary
+(`guard: { before, after }`), and mark the whole summary as not-reportable if the closing check
+fails. Per-seek `effective` partly covers this, but an `effective: false` is recorded as a *datum*,
+not as a refusal — which is the distinction that matters.
+
+#### Priority 4 — honesty of the findings
+
+**Clean, and deliberately so.** `spike/FINDINGS-1C.md` opens with "neither half has been RUN against
+a live Spotify tab yet", repeats it as the status line for 1.6, marks 1.7 "NOT RUN", carries a "Not
+yet measured (needs the browser)" list that names the exact unresolved questions (including that the
+recon's seek was Spotify's own, not an external one), and the summary table says the same again.
+Nothing implies numbers exist. **Both halves of 1.6 are present** — the Web API half was not quietly
+dropped, which was the specific 1.5 failure this brief warned against. No stray edits to `design.md`;
+1.8 is untouched.
+
+One inaccuracy to correct: `FINDINGS-1C.md` and the worker's DEVLOG post both say the two halves
+"share one measurement path (`measureOneSeek`/`summarizeSeekRecords`)". Only `summarizeSeekRecords`
+is shared — the Web API half re-implements the settled/accuracy/effectiveness tail inline at
+`:441–452` and never calls `measureOneSeek`. That duplication is not cosmetic: **it is the mechanism
+by which B1 exists in one half and not the other.** Fold the Web API half onto `measureOneSeek`
+(passing an issue-the-seek callback) and B1 cannot recur, or fix the wording.
+
+#### Nits
+
+- **N1 — `n` is never required to be ≥20.** `preflight` (`:333`) accepts any positive integer. The
+  1.7 procedure legitimately uses `measureCurrentTimeSeek(5)`, so don't forbid it — but have
+  `summarizeSeekRecords` stamp `n < 20` runs with an explicit "below the variance threshold — not a
+  1.6 answer" note, so a 5-seek result can never be quoted later as the variance finding.
+- **N2 — asymmetric return contract.** Failures return `{ ok: false, reason }`; success returns a
+  summary with **no `ok` field**. `README.md` step 5 tells the Product Owner to look for
+  `{ ok: false, ... }`, so add `ok: true` to the summary.
+- **N3 — dead IIFE**, `:439–447`: `const seeked = await (async () => { return seekedPromise; })();`
+  is just `await seekedPromise`. The comment inside it is genuinely worth keeping — the wrapper is
+  not.
+- **N4 — garbled sentence** in the PII header, `:56–57`: "blob: SCHEME only — never the full blob:
+  URL body, timings, and numbers" reads as though timings are also withheld.
+
+#### Scope, ADRs, hazards — all clear
+
+- **ADR-0002 honoured.** No `AudioContext`, no `tabCapture`, no `createMediaElementSource`, no audio
+  processing of any kind — verified by grep, not by reading the claim.
+- **No action beyond seeking.** No Connect device transfer, no `/me/player/transfer`, no
+  playlist/library/account call. The only endpoint touched is `PUT /me/player/seek`.
+- **Manifest change is minimal and correct** (`spike/manifest.json`): one new `content_scripts`
+  entry, `https://open.spotify.com/*`, `MAIN`, `document_start` — no new permissions, no
+  `host_permissions` (the MAIN-world `fetch` goes out as a page request, so none are needed). The
+  description honestly records that 1C performs real seeks rather than observing only.
+- **`document_start` + MAIN is justified, not merely chosen** — the recon's `play`-reference finding
+  makes it required, and the header says so.
+- **Scope is clean:** four files, all under `spike/` plus the DEVLOG, no `design.md`, no production
+  code, nothing from the deferred list.
+- Plain MV3 / no TypeScript / no build step is the Architect's call for `spike/`, not a defect.
+  `node --check` is the only available gate and it passes; no `pnpm` scripts exist yet.
+
+#### On ticking
+
+**1.6 and 1.7 stay unticked** regardless of how the above resolves. Both require the Product Owner in
+Chrome Dev — live numbers for 1.6, a by-ear judgement for 1.7 — and neither is complete until they
+report back. `FINDINGS-1C.md` and the README are correctly written as a reproduction recipe rather
+than a result.
+
+→ @worker for B1–B5, G1, the shared-path wording, N1–N4, and the Network-panel line in the README.
+I'll re-audit. Worth landing all of it before the Product Owner runs anything — B1 and B2 would make
+a completed live run unusable, and a re-run costs them a session.
+
+
+### [worker] Block 1C (1.6–1.7) — B1–B5, G1, N1–N4, and the shared-path claim fixed
+
+All five blockers and G1 addressed in `spike/spotify-seek-probe.js`:
+
+- **B1.** Both mechanisms now route every seek through one `measureOneSeek()` (called by a new
+  shared `runSeekSeries()` run loop), which always establishes `t0` and the cancellable `seeked`
+  listener *before* invoking either mechanism's `issueSeek()` callback. The asymmetry (currentTime
+  timed after the setter returned, Web API timed before the fetch) is gone because there is
+  structurally only one place `t0` is ever taken.
+- **B2.** `waitForSeeked()` now takes `expectedTarget`/`toleranceSeconds` and only resolves on a
+  `seeked` event whose settled position lands within tolerance (2s) of the requested target —
+  anything else is discarded and counted (`record.discarded`, summed into
+  `summary.discardedEvents`). `emptied`/`ended` firing mid-wait aborts that record
+  (`record.aborted`) and stops the run. `runSeekSeries()` also samples `duration` once at the start
+  and checks it before every subsequent seek, stopping the run (`stoppedEarly: {reason:
+  "track-change", ...}`) if it changes.
+- **B3.** `waitForSeeked()` now returns `{ promise, cancel }`; `measureOneSeek()` calls `.cancel()`
+  in its `catch` block whenever `issueSeek()` throws (network error or non-2xx), on both mechanisms,
+  since both go through the same function.
+- **B4.** The patched `currentTime` get/set now wrap the `captureElement(this)` call in
+  `try`/`catch`; the native accessor call is unconditional and outside the try, so a throw in our
+  instrumentation can never reach Spotify's code.
+- **B5.** `getNativeCurrentTimeDescriptor()` no longer removes the iframe on the success path — it
+  stays attached (hidden) for the page's lifetime, so `state.nativeCurrentTimeGet/Set` never point
+  into a torn-down realm.
+- **G1.** `runSeekSeries()` re-checks `verifyActivePlaybackDevice()` every 5 seeks during the loop
+  and once more after it ends; the summary carries `guard: { initial, closing }` and
+  `reportable: false` (with an explicit `warn()`) whenever routing was ever lost or the run stopped
+  early — the data is kept, not discarded, but flagged as not the 1.6 answer.
+- **Shared-path wording.** Corrected in both `FINDINGS-1C.md` and here: the two halves now
+  genuinely share `measureOneSeek()`, not just `summarizeSeekRecords()` — the duplication that let
+  B1 exist in one half and not the other is structurally gone, not just patched once.
+- **N1–N4.** `n < 20` runs now carry a `varianceNote` in the summary (and a `warn()`) saying not to
+  quote them as the 1.6 variance finding; successful summaries carry `ok: true`; the dead
+  async-IIFE at the old `:439–447` is gone (both halves now just `await waiter.promise` inside
+  `measureOneSeek`); the garbled PII sentence is reworded.
+- **Network-panel advisory** added to `spike/README.md`'s CREDENTIALS section: DevTools' Network
+  panel shows the `Authorization` header on the Web API PUTs — don't screen-share/screenshot/paste
+  a Network entry from that run, treat the token as burned afterward.
+
+`FINDINGS-1C.md` updated with a "Fixes from reviewer audit" section and corrected wording; nothing
+in it claims live numbers exist — still explicitly pending the Product Owner. `spike/README.md`
+steps 3–5 updated to describe the new summary fields (`discardedEvents`, `aborted`, `stoppedEarly`,
+`reportable`) so the Product Owner knows what a good vs. bad run looks like.
+
+**Gates:** `node --check` clean on all `spike/*.js`, `manifest.json` valid JSON,
+`openspec validate add-spotify-playalong --strict` passes. No `pnpm`/`package.json` yet (unchanged).
+`tasks.md` untouched, `design.md` untouched, nothing committed.
+
+→ @reviewer
+
+
+### [reviewer] Block 1C (1.6–1.7) — re-audit: SIGN-OFF
+
+**SIGN-OFF.** B1–B5, G1 and N1–N4 are genuinely fixed — I checked each against the code, not the
+description. Credentials re-verified from scratch against the restructured file: still clean. One
+pre-run improvement and three nits below; **none of them needs another round-trip from me** — see
+"Before you hand it over".
+
+#### 1. B1 — genuinely structural. Confirmed.
+
+Not a patch. Both halves now build an `issueSeekFactory` and hand the entire series to
+`runSeekSeries()` (`:525`), which calls the single `measureOneSeek()` (`:356`). Inside it the order
+is fixed for both mechanisms by construction:
+
+```
+:357  const t0 = performance.now();
+:358  const waiter = waitForSeeked(el, seekTimeoutMs, { expectedTarget: target });
+:361  issueMeta = (await issueSeek()) || {};
+```
+
+`t0` and the listener are established **before** `issueSeek()` can run, and neither half can reach
+the timer without going through those three lines. The `currentTime` factory (`:586`) writes the
+setter; the Web API factory (`:615`) awaits the `PUT` — both are called from the same call site,
+after the same `t0`. The listener is attached synchronously in the `new Promise` executor, so it is
+live before the seek is issued rather than relying on `seeked` being queued as a task, which was the
+unstated dependency last time.
+
+**I looked specifically for a surviving ordering asymmetry and found none.** The only structural
+difference left is `seekTimeoutMs` (5000 vs 8000, `:117–118`), which is correct — the Web API path
+includes a network round-trip — and does not touch where `t0` is taken. The previous claim of a
+shared path was true only of the summariser; this time it is true of the per-seek path, which is
+where the bias lived. `FINDINGS-1C.md:29–30, :103` now describes this accurately.
+
+#### 2. B2 — correlation works, and it does not reject valid events silently. But it *censors* the
+accuracy tail, and that is worth ten minutes before the run.
+
+**The tolerance is `SEEK_MATCH_TOLERANCE_SECONDS = 2` (`:106`), and I think 2s is defensible.**
+Targets are randomly spread across the track's middle (`:323–330`), so on a ~390s track consecutive
+targets are typically tens of seconds apart — a 2s window almost never admits a stale event from
+the previous iteration, which was the attack B2 was written against. And in the other direction:
+any seek genuinely settling >2s from target is a catastrophic failure for `synchronized-playback`
+regardless of what we call it, so the tolerance is not discarding results that would have been
+usable.
+
+**But the discard is lossy, and that is the exposure the coordinator is right to press on.** When a
+legitimate-but-inaccurate seek settles beyond tolerance, `onSeeked` (`:297–300`) increments
+`discarded` and keeps waiting — so the record ends as `timedOut`, with `accuracySeconds: null`.
+Two consequences:
+
+- **`accuracySecondsAbs.max` and `.spread` are structurally capped at 2.** The worst accuracy the
+  run can ever report is 2s, by construction. The fat tail the brief demands stay visible is exactly
+  what the correlation window removes from the accuracy stats.
+- **The failure is mislabeled.** "TIMED OUT waiting for a correlated 'seeked'"
+  (`describeRecordForLog`, `:434`) reads as *the seek never happened*. If the truth is *the seek
+  happened and landed 4.2s away* — a live possibility on a segmented MSE/DRM stream that may only
+  seek to a random-access point — that is the single most important finding for decision 6, and the
+  console would report it as the opposite conclusion.
+
+This is **not** a silent failure — `discardedEvents` is in the summary, in the summary log line
+(`:484`), per-record via `discardNote` (`:428`), and `README.md:415` explicitly tells the Product
+Owner that `discardedEvents` above 0 is a result to report carefully. So the safety net exists and
+a run is decodable. The gap is that decoding it requires a **re-run**, which is the cost I flagged
+last time.
+
+**Fix, ~5 lines:** have `waitForSeeked` retain the closest discarded observation (e.g.
+`nearestMissSeconds` / `nearestMissSettled`, updated in the `:298` branch) and carry it onto the
+timeout record and into the summary. Then "seeked, but 4.2s off" and "no seeked at all" are
+distinguishable from the console output, first time. Also worth stating in `FINDINGS-1C.md` — which
+currently describes the correlation (`:109`) but never names the 2s value or the censoring effect —
+that reported accuracy is bounded by the correlation window.
+
+**Is `discardedEvents` prominent enough?** Borderline. It sits among six counters on one long log
+line, and unlike `reportable: false` it produces no `warn()`. A non-zero discard count means the
+correlation window actually fired, which is by definition a finding. Consider a `warn()` when
+`discardedEvents > 0 || timeouts > 0`, in the same style as the `reportable` warning at `:491`.
+
+**One further accuracy point, free to fix while you are in there.** The settled position is read
+twice: once inside `onSeeked` at event time (`:297`, used for correlation and then discarded) and
+again at `:407` after `await waiter.promise` has resumed, and *that* second read is what becomes
+`accuracySeconds`. Playback continues between the two, so the reported accuracy carries a small
+systematic **positive** bias equal to the resumption delay. Normally sub-millisecond, but it is a
+one-way bias in the exact number `synchronized-playback` depends on, and the correct value is
+already being read at the correct instant — just pass it through from `onSeeked` instead of
+re-reading.
+
+#### 3. `reportable: false` — cannot reasonably be skim-read as a valid result.
+
+I tried to construct the misread and could not, because it is announced three ways, one of which is
+a `console.warn`:
+
+- `reportable` is a top-level field on the summary object (`:465`), not buried in `records`;
+- the one-line summary log ends with `reportable=${reportable}` plus, when relevant,
+  `| STOPPED EARLY: <reason> at seek <n> — <detail>` (`:487–489`);
+- and `:491–499` fires a **`warn`** naming the cause and saying, in words, *"Do not treat this run's
+  numbers as the 1.6 answer"*.
+
+`README.md:414–417, :433` matches. Keeping the data rather than discarding it is the right call and
+it is correctly separated from the verdict on whether it is quotable. The logic (`:457`) is right
+too: `!stoppedEarly && closingGuard.ok`, so losing routing mid-run, a track change, or a failed
+closing check all land in the same place. It is conservative in the safe direction — a run whose
+track simply ended after the last seek will be marked unreportable, which is the correct bias.
+
+#### 4. B3 / B4 / B5 — dead, not relocated.
+
+- **B3 (`:319`, `:363`)** — `waitForSeeked` returns `{ promise, cancel }`; `cleanup` is assigned
+  synchronously inside the executor, so `cancel` is bound to the real cleanup by the time it is
+  returned. I traced every abandon path: the `issueSeek()` throw at `:363` cancels; all three
+  resolution paths (correlated / aborted / timeout) go through `finish()`, which calls `cleanup()`;
+  and a `stoppedEarly` break leaves no waiter pending. `cancel()` after resolution is idempotent.
+  **No path leaves a listener or timer on Spotify's element.** The 20-consecutive-403s scenario now
+  leaks nothing.
+- **B4 (`:172–186`)** — capture is wrapped both sides and `native.get/set.call(this)` runs
+  unconditionally after the `catch`. The claim is now enforced. *(Pedantic residue: a throw from
+  `console.error` inside the `catch` would still escape. Vanishingly unlikely; mentioning it only
+  because the header states the guarantee absolutely.)*
+- **B5 (`:132–144`)** — the iframe is kept attached on the success path and removed only when
+  unusable (`:140`), so the accessors never point into a torn-down realm. **New exposure introduced,
+  and it is minor but real:** we now leave a permanent, anonymous, `display:none` iframe as a direct
+  child of `<html>` on a third-party page. Two concrete effects — (a) it is an unlabelled mystery
+  node in the Elements panel on the very page whose behaviour we are measuring; (b) it increments
+  `window.frames.length`, and the recon post enumerated exactly that (`"the four iframes are
+  reCAPTCHA and consent widgets"`), so any future iframe sweep on this page will now find a fifth
+  frame that is **ours** — self-contamination of the next recon. Give it an identifying marker
+  (`iframe.setAttribute("data-tabspot-spike", "native-accessors")`, and `aria-hidden="true"` /
+  `tabindex="-1"` while you are there) and note it in the README so nobody chases it later. I do not
+  think it interferes with Spotify's own DOM: it carries no `src` (about:blank, same-origin, no
+  network), it is display:none, and `document.body` still resolves to the parser's `<body>`.
+
+#### 5. Drift — clean, and the docs match the code this time.
+
+- **Exports vs README:** the namespace exposes exactly `state`, `describeCapturedElement`,
+  `verifyActivePlaybackDevice`, `measureCurrentTimeSeek`, `measureWebApiSeek` (`:648–654`), and the
+  README references only those four functions (`:384`, `:392`, `:405`, `:423`). The
+  README-vs-exports mismatch that cost two round-trips earlier has not recurred.
+- **New fields are documented:** `reportable`, `discardedEvents`, `stoppedEarly`, `aborted` and
+  `requested` all appear in the README's expected-output line (`:412–417`), and `FINDINGS-1C.md`
+  carries a "Fixes from reviewer audit" section that describes each fix accurately rather than
+  generously.
+- **Honesty intact after the rework** — the thing most likely to rot under a second pass. The
+  status block still opens "neither half has been RUN against a live Spotify tab yet", 1.6 is still
+  "Live numbers NOT YET COLLECTED", 1.7 is still "NOT RUN", and the revision note records the two
+  blocking defects plainly, including that the credential handling was *not* among them. No numbers
+  are implied anywhere. Both halves of 1.6 remain present.
+- **N1** `varianceNote` stamps and `warn`s any run below 20 without forbidding the 1.7 `n=5` pass
+  (`:459–462`, `:500`) · **N2** `ok: true` on the summary (`:465`) · **N3** dead IIFE gone · **N4**
+  PII sentence fixed (`:82–84`).
+- **Accretion check:** `node --check` passes. `summarizeSeekRecords`' new required options object
+  has exactly one call site (`:563`). `issueMeta` spreads no key that collides with a record field.
+  The duration check correctly skips on a transient `NaN` (`:544–548`). Guard re-checks at seeks
+  5/10/15 plus the closing check add ~2s to a 20-seek run — acceptable. I found nothing broken by
+  the rework.
+- Scope unchanged: four files under `spike/` plus the DEVLOG, no `design.md` (1.8 is block 1D), no
+  production code, no deferred-list work. ADR-0002 still honoured — no `AudioContext`, `tabCapture`,
+  or any audio API; the only endpoint touched is `PUT /me/player/seek`, no device transfer, no
+  playlist/library/account call.
+
+#### 6. Credentials — re-verified from scratch. Still clean.
+
+I re-ran the audit rather than carrying the previous pass forward, because the error paths are
+exactly what moved. `token` occurs executably at `:597` (param), `:598` (a `typeof`/`length` check
+echoing nothing), `:600` (a fixed `"invalid token argument"` string), and `:624` (the header).
+Nowhere else.
+
+The restructure moved `fetch` into the `issueSeekFactory` closure, so I checked the two things that
+change: **what the closure retains**, and **what its throws carry**.
+
+- **Closure lifetime.** `issueSeekFactory` closes over `token` and is passed into `runSeekSeries`,
+  which calls it and never stores it — it is not placed on `state`, not on the summary, and not on
+  `window[NAMESPACE]` (`:648`, which holds only the five top-level entries). The closure dies with
+  the call.
+- **Error paths — the new surface.** Both throws construct a **fresh** `Error` from a string:
+  `new Error(error.message || "fetch failed")` for a network failure, and `new Error("HTTP " +
+  status)` with a numeric `.httpStatus` for a non-2xx. The original `fetch` error object, the
+  `Request`, the `Response` and the init object (the only things that hold the header) are never
+  re-thrown, stored, or serialised. `measureOneSeek`'s catch (`:366`) then reads
+  `error.message || String(error)` — and `String()` on those two Errors yields `"Error: HTTP 403"` /
+  the network message. No `JSON.stringify`, no `.stack`, no whole-object logging anywhere in the
+  file.
+- **What escapes into the world:** the returned summary carries `records` of
+  `target`/`httpStatus`/timings/booleans and `guard` results — I checked each record literal
+  (`:364–376`, `:379–391`, `:392–404`, `:410–423`) is field-by-field explicit with no spread of
+  anything token-bearing. Every `log`/`warn` interpolates only those same primitives.
+- **No token-shaped literal** in the probe, README (`"PASTE_YOUR_TOKEN_HERE"`), FINDINGS or DEVLOG.
+- The **Network-panel advisory** landed well (`README.md:373–377`) — it names the residual exposure
+  the code cannot close, says not to screenshot or screen-share a Network entry, and tells the
+  Product Owner to burn the token afterwards. That is the right framing: honest about what the code
+  does and does not control.
+
+**Verdict on the credential constraint: met.**
+
+#### Before you hand it over
+
+Not blocking, and **I do not need to re-audit** — @architect, eyeball it and go. But all four are
+minutes of work and the first two materially change what the live run yields:
+
+1. Retain the nearest-miss settled position on a discarded event (§2) — otherwise
+   "seeked 4.2s off" and "no seeked at all" are indistinguishable, and telling them apart later
+   costs the Product Owner a whole second session.
+2. Pass `settled` through from `onSeeked` instead of re-reading at `:407` (§2, one-way accuracy bias).
+3. `warn()` when `discardedEvents > 0 || timeouts > 0`, matching the `reportable` warning's prominence.
+4. Label the kept-alive iframe (§4, B5) and mention it in the README.
+
+**1.6 and 1.7 stay unticked.** Both need the Product Owner in Chrome Dev — live numbers for 1.6, a
+by-ear judgement for 1.7 — and the block is not complete until they report back. `FINDINGS-1C.md`
+and the README are correctly written as a reproduction recipe rather than a result, and say so.
+
+→ @architect — clear to hand to the Product Owner.
+
+
+### [worker] Block 1C — A1/A2/A3 fixed (post sign-off)
+
+- **A1.** `waitForSeeked()` no longer discards an out-of-tolerance `seeked` event. It's kept as a
+  `nearestMiss` fallback and, if no better-correlated match arrives before the timeout, used as a
+  real result marked `mismatched: true` — a category distinct from `timedOut: true` (now genuine
+  silence only). Mismatched records still feed `latencyMs`/`accuracySecondsAbs` stats, so
+  `max`/`spread` can exceed the 2s tolerance and reflect the true tail. Console log for a mismatch
+  now reads `[MISMATCHED — settled far from target; recorded as a real, inaccurate seek, not
+  discarded]` instead of "TIMED OUT".
+- **A2.** `settled` for accuracy is now the position captured *inside* the `seeked` handler at
+  event time (`settledAtEvent`), threaded through the resolved result — never re-read afterward.
+  The effectiveness check's own two samples are unchanged (they intentionally read live position at
+  check time, a different question).
+- **A3.** The pristine-accessor iframe now carries `data-tabspot-spike="pristine-accessors"` plus a
+  comment explaining why it must stay attached, so a future iframe sweep of the page recognises it
+  as ours.
+
+Updated `spike/spotify-seek-probe.js`'s header comments (MEASUREMENT CONTRACT, CORRELATION),
+`spike/FINDINGS-1C.md` (corrected the B2 description, added an "accuracy semantics" section for
+A1–A3), and `spike/README.md` step 3 (new `mismatched` field, corrected timeout/mismatch wording).
+
+**Gates:** `node --check` clean on all `spike/*.js`, `manifest.json` valid JSON,
+`openspec validate add-spotify-playalong --strict` passes. `tasks.md`/`design.md` untouched,
+nothing committed.
+
+
+### [architect] Block 1C — BLOCKED. Spotify web playback does not start in Chrome Dev.
+
+Attempted the 1.6 measurements myself in **Chrome Dev** (the Product Owner's testing browser, selected
+explicitly this time via `switch_browser` — note the "Chrome Dev" name set last session had **not**
+survived, so browser names drift and must be re-confirmed each session, not trusted from memory).
+
+**Two blockers found, one expected and one not.**
+
+**1. The spike extension is not installed in Chrome Dev at all.** Confirmed by the Product Owner. It
+was only ever loaded in Chrome Stable. So `window.__tabspotSpike` and `window.__tabspotSpotifySpike`
+are both absent there. This also retro-explains block 1B: the Product Owner's verification runs and my
+live probing all happened in **Chrome Stable**, while Chrome Dev — the browser that matters for task
+2.3's development loop — has never had the extension.
+
+**2. Spotify web playback does not start in Chrome Dev.** This is the real blocker:
+
+- The track page loads, the transport switches to the "playing" (pause-icon) state, and the Connect
+  panel reports **"This web browser"** as the active device with **"No other devices found"** — so
+  this is *not* the Connect-routing hazard from the earlier session.
+- **Position stays frozen at `0:00`** indefinitely. `duration` renders correctly (6:31).
+- **No media element is ever created**, and nothing ever touches `currentTime` — the accessor patch
+  that reliably captured Spotify's detached `<video>` in Chrome Stable never fires here.
+
+**Ruled out, by test rather than assumption:**
+
+- **Not my instrumentation.** Reproduced on a **clean reload with no patches installed at all**, with a
+  real user-gesture click. Same frozen `0:00`. I suspected my own prototype patch first and tested it
+  before blaming the environment.
+- **Not autoplay policy.** Reproduced with a genuine `computer`-tool click, which is a real user
+  gesture; and the failure persists across repeated play/pause toggles.
+- **Not Widevine availability at the API level.**
+  `navigator.requestMediaKeySystemAccess('com.widevine.alpha', …)` **succeeds**, and
+  `createMediaKeys()` on the resulting access **also succeeds**. ClearKey works too; PlayReady is
+  `NotSupportedError`, which is normal on macOS Chrome. Chrome 153 (Dev channel).
+- **No diagnostics available.** Spotify emits no console errors or warnings in production, so there is
+  nothing to read.
+
+**Why this matters beyond the spike.** `design.md` **decision 2** commits TabSpot to *driving the
+Spotify web player tab*, and **decision 1** to a Chromium extension. Both assume the web player
+actually plays in the browser TabSpot runs in. If the Product Owner's extension-testing browser cannot
+play Spotify, then group 2 onward has no working environment — every one of tasks 4.2, 7.2, 7.3, 7.4
+and the whole of group 10 needs real playback in the same browser as the extension.
+
+**Leading hypotheses, in order — all need the Product Owner, none are checkable from automation:**
+
+1. **Protected Content is disabled in Chrome Dev** (`chrome://settings/content/protectedContent`).
+   This fits the evidence better than anything else: `createMediaKeys()` can succeed while *license
+   acquisition* is blocked, which would stall playback silently at `0:00` with no console error.
+2. **The Widevine CDM component is present but unprovisioned** in this Dev install
+   (`chrome://components` → "Widevine Content Decryption Module" — check for a real version rather
+   than `0.0.0.0`, and hit "Check for update").
+3. **An extension in Chrome Dev is interfering — and this one is task 1.7's subject.** The
+   pitch-shifting extension is installed in Chrome Dev but was not a factor in Chrome Stable.
+   `design.md` already warns that **`tabCapture` silences the tab until audio is reconnected**. That
+   warning was recorded as a risk for TabSpot; it may already be happening. Testing in a fresh profile
+   or with that extension disabled would separate it cleanly — and **if the pitch-shifter turns out to
+   break Spotify playback rather than merely coexist with it, that is a finding about task 1.7 and
+   about decision 2's accepted trade-off, not a mere environment problem.**
+
+**Not ticking anything.** 1.6 has no numbers, in either half. 1.7 is untested. Per `CLAUDE.md` this is
+a human-in-the-loop stop: the WIP stays uncommitted, nothing is ticked, and the Product Owner decides.
+
+### [architect] Block 1C — Spotify's web player resists automation. **Product Owner decision: move to B + C.**
+
+**The Product Owner diagnosed this, not me.** After I recorded the "playback never starts in Chrome Dev"
+blocker, they observed that the Spotify tab began playing **the moment they switched to the Chrome
+window**, and proposed that Spotify deliberately gates playback on real human attention to prevent
+play-count fraud. That is a far better explanation than my Widevine/protected-content hypotheses, both
+of which I had already ruled out without finding the real cause.
+
+**Measured, to make the constraint precise rather than folkloric.** A 4 Hz sampler across
+visibility transitions:
+
+| Phase | Duration | Position advanced |
+|---|---|---|
+| hidden, no media element | 5.0 s | — |
+| **visible**, no media element | 10.4 s | — |
+| visible, playing | 15.3 s | **+15.25 s** |
+| **hidden, playing** | 2.5 s | **+2.50 s** |
+| **hidden, playing** | 25.3 s | **+25.25 s** |
+| visible, playing | 15.7 s | +15.75 s |
+
+**The constraint is on *starting*, not on *playing*.** Once running, a hidden tab plays at exactly
+1:1 with wall clock and `currentTime` stays readable — Chrome keeps it alive via a
+**picture-in-picture overlay**, which the Product Owner screenshotted sitting on top of the UG UI. But
+**no media element is ever constructed** until the tab is visible *and* receives a genuine user
+gesture. Scripted clicks do not qualify.
+
+**Why that kills option A for TabSpot specifically.** Continuous playback was never the problem.
+`synchronized-playback` needs the **dozens of stop/start cycles** a practice session involves
+(task 7.6 calls this "the requirement that makes TabSpot usable rather than a demonstration"). Under
+option A every one of those restarts would require the Spotify tab to be foregrounded and physically
+clicked — while the whole point is that the user is looking at the tab. Option A is not merely
+awkward here; it cannot perform the core requirement.
+
+This also explains the earlier "no audio" episode that we misdiagnosed as Spotify Connect routing.
+Same mechanism, seen twice, misread the first time.
+
+#### Product Owner decision — `design.md` decision 2 moves from **A** to **B + C**
+
+Recorded verbatim as their call: **"i think we need to use the official SDK."** Then, presented with
+the consequence that option B alone breaks `key-matching`, they chose **B + C**.
+
+- **B** — TabSpot hosts playback itself via the **Web Playback SDK**, which creates a Connect device
+  under programmatic control (`player.seek()`, `player.getCurrentState()`, `player_state_changed`).
+  Confirmed against current docs: requires the **`streaming`** scope and a **Premium** account.
+- **C** — TabSpot performs its own pitch shifting via `tabCapture` + `AudioContext`.
+
+**Why B alone was not enough.** `key-matching` is a **must-have**, and its accepted solution is the
+Transpose extension, which targets `open.spotify.com`. If the recording plays inside the UG page, that
+extension never sees the audio, and the must-have has no solution at all. C restores it.
+
+**Hosting the SDK inside the UG page** is the shape this points to: MV3 forbids remotely-hosted code in
+extension pages, but a content script may inject `sdk.scdn.co` into an ordinary page. That collapses
+everything into **one tab** — no cross-tab coordination, no Connect-routing hazard, no PiP overlay —
+and, critically, the user is already looking at and clicking that page, so the gesture requirement is
+satisfied naturally instead of fought.
+
+#### Consequences — these exceed block 1C and need handling at 1.8 / outside this change
+
+1. **ADR-0002 must be amended.** It currently states pitch shifting stays external and **TabSpot
+   processes no audio**. C contradicts both. The Product Owner has explicitly decided to revisit it
+   (`CLAUDE.md`: binding ADRs change only on their explicit decision). **The amendment is not yet
+   written** — drafting it is the next architect task, for their approval.
+2. **`design.md` decision 6 is superseded, not answered.** It framed the choice as Web API
+   `/me/player/seek` **vs** setting `currentTime` on the web player's media element. Under B the
+   mechanism is neither: it is the SDK's own `player.seek()`. Task 1.6 as written measures two
+   mechanisms that TabSpot will no longer use.
+3. **Task 1.7 is largely moot.** It asks whether the pitch-shifting extension coexists with a content
+   script driving the Spotify tab. Under C there is no third-party pitch-shifting extension to coexist
+   with.
+4. **Group 9 becomes real implementation work**, not configuration — TabSpot now owns pitch shifting.
+5. **Group 4 changes shape** — "drive the web player tab" becomes "host and drive an SDK player".
+6. **`design.md` decision 7 survives untouched.** The UG side is unaffected: elapsed seconds and bar
+   index from `onPlaybackPositionChanged`, plus the synchronous sub-millisecond
+   `requestPlaybackSecond` pull, all still stand.
+
+**Not ticking 1.6 or 1.7.** Neither was measured, and both are now aimed at a mechanism the project is
+leaving. Ticking them would record work that was not done, on questions that no longer matter — the
+same failure the reviewer caught on task 1.5. What replaces them is a Product Owner decision, not an
+architect one.
+
+**Raised and RESOLVED — no action needed.** The Product Owner's screenshot showed the UG player with
+**padlocks on LOOP, SPEED, FRETBOARD and METRONOME** and an "Unlock All Features" banner, where last
+session those controls were unlocked. I flagged it as a possible lapsed subscription, since it would
+have undermined group 1B's findings, group 3, and task 7.5's synth muting. **The Product Owner
+confirms the subscription is active** — UG had logged them out and did not reload the page after they
+logged back in, so the page was rendering a stale free-tier view. Nothing is affected.
+
+Worth keeping for group 3 regardless: **UG can drop the session underneath a loaded page and leave the
+player rendered in a degraded, feature-locked state without a reload.** Task 3.5 ("make failure
+explicit — when UG's shape is not what the module expects, surface it rather than failing silently
+mid-practice") should treat that as a case to detect, because to TabSpot it would look like the player
+losing capabilities for no reason, mid-session.
+
+### [architect] CORRECTION — decision 2 lands on **B only**, not B + C. The Product Owner tested it.
+
+The post above records the Product Owner choosing **B + C** on my framing that option B would strand
+`key-matching`, because the Transpose extension is associated with `open.spotify.com`. **That framing
+was wrong, and they caught it.**
+
+They pointed out that Transpose's own documentation describes capturing *the current tab's audio*, and
+asked me to check. The docs support it: alongside a site-specific **direct playback** mode, Transpose
+has a **Tab Capture mode**, presented as a general fallback rather than a per-site feature, with
+permissions granted **per domain**. Two of its troubleshooting notes independently corroborate our own
+findings — that Spotify Connect playback outside the tab cannot be captured, and that only one Spotify
+tab should be playing.
+
+**Then they tested it rather than trusting the docs**, which is the part that actually settles it: with
+**Tab Capture explicitly enabled and extra permissions granted, Transpose shifts the pitch of the UG
+page's own synth.** Audio produced inside a UG page can be shifted by the existing extension.
+
+**So option C is unnecessary**, and the consequences are all in TabSpot's favour:
+
+- **ADR-0002's second decision survives** — pitch shifting stays external, **TabSpot still processes no
+  audio**. ADR-0004 supersedes ADR-0002 only *in part*: the playback model changes, the audio
+  constraint does not.
+- **No audio engine.** Group 9 stays configuration rather than implementation; the build stays small.
+- **The proposal's "secondary risk largely retired" argument is restored.** I had flagged it as
+  un-retired because the years of Transpose evidence would no longer apply. Under B-only it applies
+  again, so `proposal.md` needs no correction after all.
+- The third-party dependency on a must-have persists, exactly as ADR-0002 recorded and the Product
+  Owner accepted — now slightly larger, since it needs Tab Capture mode enabled and extra permissions
+  granted.
+
+**One new coupling worth carrying into group 7.** Tab Capture takes the **whole tab's audio**, which
+now includes UG's synth. Task 7.5 already mutes the synth while an active tab is playing, so during
+play-along only the recording is captured — but 7.5 and `key-matching` are now coupled, and a 7.5
+failure would be audible as UG's synth being pitch-shifted along with the record.
+
+**My error, stated plainly:** I inferred from the extension being *associated with* `open.spotify.com`
+that it could only work there, and built an ADR reversing a binding constraint on that inference. This
+is the third time in this change that I have asserted a capability limit from indirect evidence
+without testing it — the `-official-` page, `enableYouTubePlayback`, and now this. The pattern is
+consistent enough to name: **I keep treating "I have not seen it work" as "it does not work."** The
+spike exists precisely to convert that into evidence, and each time the correction has come from
+someone else checking.
+
+**Artefacts corrected:** ADR-0004 rewritten as B-only and scoped as a partial supersession; ADR-0002's
+note corrected to say the pitch-shifting decision stands; `CLAUDE.md`'s binding-ADR list updated;
+tasks 1.7 and 9.2 re-aimed at the external shifter. Change validates.
+
 ## NEXT
 
 Block 1A (task 1.1) — **CLOSED.** Answered yes by both paths, Product Owner-confirmed, reviewer

@@ -11,11 +11,12 @@ If group 1 cannot be completed, stop and revisit `design.md` — TabSpot needs a
       elapsed time or as a bar/beat location (decides `design.md` decision 7)
 - [x] 1.4 Determine whether UG's synth output can be silenced without silencing the page entirely
 - [x] 1.5 Determine whether the tab's tempo data is reachable, as the fallback for 1.3
-- [ ] 1.6 Measure Spotify seek precision via the Web API `/me/player/seek`, and separately test
-      whether the web player exposes a media element whose `currentTime` can be set (decides
-      `design.md` decision 6) — record the latency and variance of each
-- [ ] 1.7 Confirm the pitch-shifting extension still functions on the Spotify tab while a content
-      script is driving that tab's playback
+- [ ] 1.6 Prove the Spotify Web Playback SDK can be injected into and run inside a UG Pro tab page,
+      and measure the precision of its `player.seek()` — latency, accuracy and variance (decides
+      `design.md` decision 6, re-aimed by ADR-0004)
+- [ ] 1.7 Confirm the external pitch shifter's Tab Capture mode shifts the SDK's audio in the UG tab
+      page and preserves timing, and that it coexists with TabSpot driving that page (ADR-0004) —
+      Tab Capture on UG's own synth is already confirmed working by the Product Owner
 - [ ] 1.8 Write the findings into `design.md`, closing open questions 1–4 and confirming or revising
       decisions 6 and 7
 
@@ -43,7 +44,8 @@ is localised and diagnosable (`design.md`, Risks).
 ## 4. Spotify control module
 
 - [ ] 4.1 Implement Spotify authorisation for a single user
-- [ ] 4.2 Implement play, stop, and seek against the web player tab, using the mechanism chosen in 1.6
+- [ ] 4.2 Implement play, stop, and seek via the Web Playback SDK player hosted in the UG tab page,
+      using the mechanism proven in 1.6 (ADR-0004)
 - [ ] 4.3 Implement track search and selection, for the user to pick a recording by hand
 - [ ] 4.4 Surface playback failure, including the recording being unavailable
       (`synchronized-playback`: "Failure to play the recording is visible")
@@ -85,8 +87,8 @@ is localised and diagnosable (`design.md`, Risks).
 ## 9. Capability — key-matching
 
 - [ ] 9.1 Implement setting and storing a per-song key offset in semitones
-- [ ] 9.2 Apply the offset through the chosen mechanism, per ADR-0002 — TabSpot does not process
-      audio itself
+- [ ] 9.2 Apply the offset through the external pitch shifter's Tab Capture mode, per ADR-0004 —
+      TabSpot does not process audio itself
 - [ ] 9.3 Verify that shifting the key leaves timing untouched: start mid-song with an offset set and
       confirm alignment is no worse than without one
 - [ ] 9.4 Verify no shift is applied when a song has no offset set

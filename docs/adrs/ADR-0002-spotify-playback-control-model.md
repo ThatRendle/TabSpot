@@ -1,6 +1,6 @@
 # ADR-0002: TabSpot drives the Spotify web player tab; pitch shifting stays external
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0004](ADR-0004-tabspot-hosts-playback-and-pitch-shifting.md)
 - **Date:** 2026-07-30
 - **Deciders:** Product Owner, with the Architect recommending
 
@@ -56,3 +56,14 @@ operating on that tab.
 
 Seek precision under this model proves insufficient in practice. At that point the precision actually
 required will be known from experience rather than estimated, and B or C can be chosen with evidence.
+
+---
+
+**Superseded in part by ADR-0004.** The revisit trigger above fired, but not for the reason stated:
+seek precision was never measured. The group 1 spike found that Spotify's web player gates playback
+*initiation* on tab visibility plus a genuine human gesture, making the repeated stop/start cycles
+required by task 7.6 impossible under this model. TabSpot now hosts playback via the Web Playback SDK
+inside the Ultimate Guitar page.
+
+**The pitch-shifting decision below still stands.** Pitch shifting remains external and TabSpot still
+processes no audio — the external extension's Tab Capture mode was tested against a UG page and works.

@@ -40,8 +40,10 @@ Read it to pick up in-flight context; write to it as you act. The `/devlog` skil
 The load-bearing decisions live in `docs/adrs/` and are binding:
 
 - `docs/adrs/ADR-0001-browser-extension-platform.md` — Chromium MV3 extension.
-- `docs/adrs/ADR-0002-spotify-playback-control-model.md` — TabSpot drives the Spotify web player tab;
-  pitch shifting stays external. TabSpot processes no audio itself.
+- `docs/adrs/ADR-0002-spotify-playback-control-model.md` — **superseded by ADR-0004.**
+- `docs/adrs/ADR-0004-tabspot-hosts-playback-and-pitch-shifting.md` — TabSpot hosts Spotify playback
+  itself via the Web Playback SDK, injected into the UG tab page. Pitch shifting stays external
+  (the extension's Tab Capture mode); TabSpot still processes no audio.
 - `docs/adrs/ADR-0003-typescript-and-wxt.md` — TypeScript with WXT, no UI framework.
 
 Per-change decisions live in that change's `design.md` `## Decisions`. Do not revisit either without
