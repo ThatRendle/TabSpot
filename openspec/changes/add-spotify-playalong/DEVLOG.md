@@ -5639,91 +5639,1308 @@ mutant — unobservable for non-negative elapsed seconds, as noted.
 
 Reporting directly to @architect per instruction — no reviewer hand-off needed for this single addition.
 
+### [architect] Brief for block 3B (3.2, 3.3, 3.4) — the live page interop
+
+**This is where 3A's model meets the actual page.** Everything 3A types is a *reading* of group 1's
+measurements; nothing in it has touched UG. 3B is the first real test of that reading, and it ends
+with the Product Owner at a DevTools console on a live UG Pro tab.
+
+#### The tasks
+
+- **3.2** Implement play/stop detection using the mechanism found in 1.2.
+- **3.3** Implement position reading using the mechanism found in 1.3.
+- **3.4** Implement synth muting using the mechanism found in 1.4.
+
+3.5 is **not** in this block — it is 3C. Build the happy path here; making failure explicit comes next.
+
+#### ⚠ READ THIS FIRST — superseded advice earlier in this DEVLOG
+
+If you read `## 1.` top to bottom you will hit this, at the end of the 1B source-analysis post:
+
+> "prefer **hooking the engine's event handlers on the component instance** over wrapping `xtzApi`
+> transport methods"
+
+**That is superseded and following it will silently produce nothing.** A later live run established
+why: the handlers are passed *into* xtz at init inside an object literal, so the engine holds the
+**original function references**. Replacing the properties on the component instance afterwards
+intercepts *nothing* — this was observed against a playthrough that demonstrably ran (timeline
+advanced to 0:40 / 7:24) and produced zero interceptions.
+
+**The correct target is `xtzApi._xtzMainWasmModule` — 30 callbacks**, invoked by the WASM
+function-pointer table as `d.onX(...)`, i.e. **looked up dynamically at call time**, so wrapping them
+*does* intercept. `_xtzAudioModule` separately carries 7 driver-level callbacks (`onDriverOpened`,
+`onDriverSuspended`, …). **Hook the WASM module object, not the component.** This is a binding
+constraint, and it is the single most likely way to waste a live run.
+
+The failure mode is nasty because it looks like success: hooks install without error, and then simply
+never fire. If you see zero events during a playthrough that is visibly playing, this is why.
+
+#### Finding `xtzApi` — the mechanism, measured
+
+**UG is Preact, not React.** This was got wrong once already in this change and built upon before it
+was caught. `__reactFiber$*` / `__reactContainer$*` / `__reactProps$*` appear on **0 of 1634
+elements**; `window.__REACT_DEVTOOLS_GLOBAL_HOOK__` is `undefined`; there is no `[data-reactroot]` and
+no `#__next`. UG aliases `preact/compat`, which is why the bundled source *reads* like React
+(`class extends i.Component`, `createRef`). **Source that looks like React is not evidence of React.**
+
+The walk that works, measured:
+
+- Host element: `div.js-page.js-global-wrapper.ug-p` — the **only** element carrying `__k` (Preact's
+  mangled `_children`).
+- From `host.__k`, DFS the vnode tree following `vnode.__k` (children), checking `vnode.__c`
+  (component instance) for an **own** `xtzApi` property.
+- Result: **8545 vnodes visited, exactly 1 hit** — a single instance of class `ji`, holding `xtzApi`
+  with 20 own + 79 prototype members, 86 of them functions. Deterministic and unambiguous.
+
+Guard the DFS against cycles with a `Set` — this was flagged in group 1 and matters on a tree this size.
+
+#### The three mechanisms
+
+**3.2 — play/stop: `onPlaybackStatusChanged`.** `n=0` Play, `n=1` Pause. **Rewind fires neither.**
+This is a genuine push event from the engine on real state changes, confirmed against a real click in
+UG's own UI (one event, 70 ms after the final position event). It is strictly better than wrapping
+`play`/`pause`/`stop`, because it catches state changes from *any* cause — keyboard shortcut, count-in
+ending, loop jump, engine-internal stop — not only the calls TabSpot thought to intercept.
+
+Only `0` and `1` were ever observed. 3A models exactly those two and rejects anything else. **If you
+see a third value on the live run, that is a finding — report it, do not quietly widen the type.**
+
+**3.3 — position: two paths, both needed, for different jobs.**
+
+- **Push — `onPlaybackPositionChanged`**, six args, decoded from 119 live events: arg **0** = elapsed
+  seconds (moved 37.7 while the wall clock moved 37.7 s — 1:1, exact), arg **3** = measure/bar index
+  (matched `onPlayingNotesInfo`'s `measureIndex` at the same timestamps), arg 1 = position within the
+  measure, arg 4 = monotonic event counter, arg 5 = page index, arg **2 = unidentified — do not model
+  it**. Cadence: median **201 ms** (~5 Hz), min 198.7 ms, **max 1625.9 ms — it stalls for over a
+  second**. Fixtures already in 3A's tests: `[59.396, 147.640, 0, 18, 202, 5]`,
+  `[67.905, 919.256, 0, 20, 233, 5]`, `[95.480, 792.330, 0, 29, 316, 8]`,
+  `[97.096, 916.512, 0, 29, 320, 8]`.
+- **Pull — `requestPlaybackSecond()` → `onPlaybackSecondResponse`**, synchronous, sub-millisecond,
+  confirmed not cached (25 ms-apart samples returned 25 ms-apart distinct values). **It returns one
+  scalar and no bar index** — the source is `this.onPlaybackSecondResponse = t => { this.props.setPlayPosition(t, …) }`.
+  3A's `PlaybackPositionSample` is a discriminated union on `source` precisely because of this; the
+  compiler will stop you reaching for `measureIndex` on a pull sample. **Do not defeat that.**
+- **Not side-effect-free.** The pull's response handler dispatches `props.setPlayPosition(...)` into
+  UG's own Redux store, with a possible re-render — the same dispatch UG's own lyrics timer already
+  makes, so not a new *class* of side effect, but polling turns an occasional call into one every
+  250 ms for the length of a song. **Whether that is actually safe at 4 Hz for a four-minute song is
+  the one claim in this block with a user-visible failure mode.** Watch for it on the live run.
+
+A third path exists and is **out of scope for this block**: the position is also observable by
+subscribing to UG's Redux store, without touching the engine. Recorded as the most decoupled option
+for future robustness work. Do not build it now.
+
+**3.4 — synth mute: `setGeneralVolume`.** Observable via `onGeneralAudioStateChanged`, which fired
+`[0.8, 0, 0]` alongside the engine log `MusicSheet::SetGeneralVolume | volume: 0.800000`. So general
+volume is settable **and** its change is observable — TabSpot can mute and *verify the mute took
+effect*. Do that; do not fire and forget.
+
+Why this and not the alternatives: the `AudioWorkletNode` has **zero `AudioParam`s**, so there is no
+worklet-level gain to turn down, and suspending the whole `AudioContext` would silence more than the
+synth. `setGeneralVolume` mutes the **engine**, not the page — the only route that silences the synth
+without silencing everything, which matters because `key-matching`'s external pitch shifter captures
+the *whole tab's* audio (decision 2).
+
+**Restore what you change.** A mute is a change to UG's state that outlives TabSpot's interest in it.
+`setSynthMuted(false)` must actually restore — capture the prior volume (0.8 on the observed run, but
+**read it, do not assume it**) rather than hard-coding a restore value.
+
+#### Binding constraints from 3A and the specs
+
+- **Wire the watcher to the loop — this is explicitly yours.** `loop.stop()` does **not** imply
+  `watcher.reset()`; only a doc comment says it should. The reviewer flagged the composition as
+  unenforced. Compose them so a stop/pause resets the rewind baseline, and **test that composition**.
+  The reset semantic and its reasoning are already documented in `lib/ug-interop/poll.ts` — a rewind
+  *while paused* is correctly invisible, because every start re-aligns through the normal start path.
+- **Nothing may run at import time.** `tab-track-linking`: an unlinked tab is completely untouched,
+  and with no linking storage until group 5, **every** tab is currently unlinked. Attaching is
+  something a caller does — in this block, the Product Owner via `window.__tabspot`.
+- **The dev handle is how this block is verified.** `window.__tabspot`, guarded by
+  `import.meta.env.DEV`. Extend it with whatever 3B needs to be driven by hand. **Re-verify the
+  production strip by grep** (prod bundle → 0 occurrences, dev build → present) rather than asserting
+  it; that differential is the evidence, and the whole module currently tree-shakes out of production.
+- **The transport is two-state.** No third state. **Rewind's destination is not established** — one
+  observation landed at `15.910`, not zero. Never encode a destination.
+
+#### `world: "MAIN"` and `minimum_chrome_version` — now yours to justify
+
+Both were deliberately excluded from 2.2 and 3A. There is now real page access to justify them.
+Group 1 established that UG's CSP is `frame-ancestors` only — **no `script-src`** — and that both a
+`world: "MAIN"` content script and an injected `<script src>` reach the page context. `world: "MAIN"`
+requires **Chrome 111+**, and `minimum_chrome_version` is a whole-extension gate.
+
+Decide, declare what you can justify, and **say why in the DEVLOG**. Note the consequence below.
+
+#### Hazards that would otherwise waste the Product Owner's live run
+
+1. **`__tabspot` reads `undefined` in DevTools' default page context** while the content script runs
+   in the isolated world. The Product Owner must switch the console's JS-context dropdown to the
+   TabSpot extension. If you move to `world: "MAIN"`, this changes — **whichever is true after your
+   change, the recipe must say so explicitly and correctly.**
+2. **Chrome clamps `setInterval` to ≥1 s in hidden tabs.** The 250 ms poll is 4 Hz *only while the UG
+   tab is visible*, and nothing observes `visibilitychange`. Judge whether it matters — the user is by
+   definition looking at the tab they are practising against — and say what you concluded. Do not
+   silently add a `visibilitychange` listener without saying so.
+3. **Hooks that install cleanly and never fire** is the signature of hooking the component instead of
+   the WASM module. See the top of this brief.
+
+#### Scope fence
+
+No Spotify anything, no OAuth or token handling, no storage schema, no UI panel, no alignment maths,
+no Redux-store subscription, and **no 3.5 failure handling** — that is 3C, which will reopen 3A's
+`UgInterop` to add a failure channel (agreed with the reviewer as a planned revision, not a defect).
+`scripts/spotify-token.sh` is task 4.1's and is not yours to touch; its hard-coded client id is a
+**public** PKCE client identifier, recorded three times as correct.
+
+#### Tests
+
+Unit-test everything that can be tested without a page: the vnode-walk algorithm against a synthetic
+Preact-shaped tree (including the cycle guard and the "no hit" case), the hook installation and
+removal against a fake WASM module object, the watcher/loop composition, and mute/restore.
+`pnpm test` currently stands at **37 passing**; it should grow.
+
+**Be honest about the boundary.** A passing test proves your code matches your model of UG, not that
+your model matches UG. State plainly in your DEVLOG post which claims only the live run can settle.
+
+#### Done-gates
+
+- `pnpm build` clean
+- `pnpm test` green
+- `openspec validate add-spotify-playalong --strict`
+- `pnpm check` clean
+
+Run them and paste the real output. Then `→ @reviewer`.
+
+#### The deliverable the Product Owner actually needs
+
+**A precise, copy-pasteable verification recipe** — exact commands, exactly what to type in the
+console, and *what they should see* for each of 3.2, 3.3 and 3.4, with an unambiguous pass/fail for
+each. Block 2A's first recipe was wrong in two ways (it contradicted itself about the browser, and its
+pass condition would have passed even with the mechanism broken) and both were caught only in review.
+**Write this recipe as an instrument, not as prose**, and expect the reviewer to audit it as one.
+
+Include what to do when a step fails — particularly step-zero failures like "`__tabspot` is
+undefined", which is a console-context problem, not a code problem.
+
+#### The standing caution
+
+Five claims have outrun their evidence on this change; the fifth was in 3A, and this block is where
+the remaining ones get settled or exposed. Everything in this brief is measured **from one session,
+on one page, in one account state**. `onPlaybackStatusChanged` was observed as `0`/`1`.
+`onPlaybackPositionChanged` fired six args in that order across 119 events. Rewind landed at `15.910`
+once.
+
+**If the live page disagrees with any of it, the live page is right and the brief is wrong** — report
+it, do not reshape the finding to fit. And if you need a fact group 1 did not establish, **say so and
+stop** rather than filling the gap with a plausible guess and a confident type.
+
+### [worker] Block 3B (3.2, 3.3, 3.4) — live page interop implemented, → @reviewer
+
+**What was built, and how it attaches.** Five new files under `lib/ug-interop/`:
+
+- `find-xtz-api.ts` — the Preact DFS exactly as measured: `document.querySelector(UG_HOST_SELECTOR)`
+  → `host.__k` → DFS on `vnode.__k`, checking each `vnode.__c` for an **own** `xtzApi`. Cycle-guarded
+  with a `Set<object>`. `findXtzApiFromHost` is exported separately so tests drive a synthetic tree
+  without a `Document`.
+- `xtz-hooks.ts` — `getWasmModule(xtzApi)` reads `_xtzMainWasmModule`; `hookWasmCallback(module, name,
+  onCall)` **wraps the property on the module object**, not a captured reference, and forwards to
+  whatever was there before. Unsubscribe restores by identity, so an out-of-order unhook can't clobber
+  a later hook on the same name.
+- `synth-mute.ts` — `createSynthMuteController` subscribes to `onGeneralAudioStateChanged` from
+  construction (before any mute), always holding the last volume UG reported. `mute()` captures that
+  as the restore target; `restore()` uses it, never a constant. If no volume was ever observed before
+  the first `mute()`, `restore()` is a **logged no-op**, not a guess — see open question below.
+- `logger.ts` — a two-line `Logger` seam (`warn(message, detail?)`) so anomalies (unrecognised
+  transport signal, unconfirmed mute, no pull response) are visible without a failure channel; 3.5
+  will give these a real return path.
+- `create-ug-interop.ts` — `createUgInterop(document, {logger?, scheduler?})` composes all of the
+  above into a `CreateUgInteropResult` (`{ok:true, interop}` or `{ok:false, reason}`, failing fast if
+  `xtzApi`, `_xtzMainWasmModule`, or any of `requestPlaybackSecond`/`setGeneralVolume`/
+  `setPlayPositionByTime` isn't found). It owns the composition the brief flagged as unenforced:
+  `onPlaybackStatusChanged` decoding **starts the poll loop on `playing` and stops it + resets the
+  rewind watcher on `paused`**, in the same hook — a caller cannot forget the wiring because there is
+  no separate call to make. Push (`onPlaybackPositionChanged`) always yields `{kind:'advance', sample
+  (source:'push', with measureIndex)}`; the poll (`requestPlaybackSecond()` → `onPlaybackSecondResponse`,
+  captured via a permanent hook + a sequence flag rather than re-hooking every 250 ms) only ever
+  surfaces `{kind:'rewind', ...}`, feeding `RewindWatcher.observe()` internally and staying silent on
+  ordinary advance — so `onPositionUpdate` never double-reports. `seekTo` (`setPlayPositionByTime`) and
+  the `dispose()` teardown (stop loop, reset watcher, restore synth if muted, unhook all four
+  callbacks, clear listeners) round out the `UgInterop` interface, since 3A's interface requires all
+  five methods to compile — these weren't separately numbered tasks but the brief's own "mechanisms
+  3B implements" list named `seekTo`, so I built it minimally.
+
+`entrypoints/content.ts`'s dev handle now exposes `attach()`/`detach()`/`interop` in addition to 3A's
+raw primitives; `attach()` is the only call that touches the page, never invoked automatically — an
+unlinked tab stays untouched until a human calls it.
+
+**`world: 'MAIN'` — required, not just justified.** `findXtzApi`'s DFS needs a live reference to UG's
+own `xtzApi` object; an isolated-world content script cannot hold that reference — different JS
+realms, no serialisation crosses it. `world: 'MAIN'` (Chrome 111+) is the only way this module's core
+mechanism works at all, so `minimum_chrome_version: '111'` is declared in `wxt.config.ts`. Consequence
+worth flagging: `window.__tabspot` now lands on the **page's own** `window`, so DevTools' *default*
+console context sees it directly — hazard 1 from the brief has flipped. The recipe below reflects
+that; do not switch the console's JS-context dropdown.
+
+**Production strip, re-verified by grep, not asserted:**
+
+```
+$ pnpm build && grep -c '__tabspot' .output/chrome-mv3/content-scripts/content.js
+0
+$ npx wxt build -m development && grep -c '__tabspot' .output/chrome-mv3-dev/content-scripts/content.js
+1
+```
+
+Prod's `content.js` is 367 bytes — `main()` compiles to an empty function body; the whole interop
+module tree-shakes out, same as 3A. Manifest carries `"world":"MAIN"` and
+`"minimum_chrome_version":"111"` in both builds.
+
+**Tests — 67 passing (was 37).** New: `find-xtz-api.test.ts` (synthetic Preact tree — no-hit,
+own-vs-prototype `xtzApi`, cycle guard terminates after visiting exactly the cyclic node once),
+`xtz-hooks.test.ts` (install/forward/restore, and one test that specifically calls the hooked
+property *fresh on each invocation* rather than through a captured reference — the property this
+change depends on, since a captured-reference test would pass even against the superseded
+component-hooking approach), `synth-mute.test.ts` (mute/restore round-trip, unconfirmed-mute warning,
+the no-prior-volume no-op), `create-ug-interop.test.ts` (full wiring against a fake page + injected
+`PollScheduler`: **the watcher/loop composition explicitly** — play starts the loop, pause stops it
+and a subsequent play has no stale baseline to misfire a rewind against; a genuine backward pull jump
+*does* surface as `rewind`; dispose restores a left-on mute).
+
+**Be honest about the boundary — these tests prove the code matches the model in this DEVLOG, not
+that the model matches UG.** Every fixture (host shape, `xtzApi` methods, the six push args, the
+`[0.8,0,0]` mute confirmation, synchronous pull/mute responses) is taken from group 1's measurements,
+not from the live page. What only the live run can settle:
+
+1. **Whether `xtzApi`/`_xtzMainWasmModule` still exist with these names and shapes today** — this is
+   the whole point of the boundary; a UG deploy could change it since group 1's session.
+2. **Whether `onGeneralAudioStateChanged` fires an initial volume on attach**, before any explicit
+   `setGeneralVolume` call. If it doesn't, the *first* `setSynthMuted(true)` in a session has no
+   observed volume to restore to — `restore()` will log `'restore() skipped: no prior volume was
+   observed before mute()'` and leave the synth muted. This is a genuine gap group 1 did not
+   establish; I did not fabricate a fallback (e.g. hard-coding 0.8) per the brief's constraint. **The
+   recipe below tests this directly as its own pass/fail.**
+3. **Whether `onGeneralAudioStateChanged`'s confirmation is synchronous** the way the pull response
+   was measured to be. Mute/restore call `setGeneralVolume` unconditionally either way — a false
+   negative here only means a spurious `'not confirmed'` log, not a broken mute — but if the log
+   appears on every mute, that's worth reporting as a finding, not silently accepted.
+4. Whether Chrome's ≥1 s `setInterval` clamp in hidden tabs matters in practice. **Judged: it does
+   not**, and no `visibilitychange` listener was added — the tab being played along to is by
+   definition the tab the user is looking at, so it's foreground for the entire practice session; the
+   clamp only bites a tab TabSpot has no reason to be polling anyway. Flagging this explicitly per the
+   brief's instruction not to add the listener silently.
+5. Whether a third `onPlaybackStatusChanged` value ever appears. `decodeTransportSignal` still models
+   only 0/1 and logs+drops anything else rather than widening the type.
+
+**Open question, not a stop:** #2 above is a real gap, but it doesn't block this block — the mechanism
+(subscribe, cache, mute-to-0, restore-from-cache) is correct and independently tested; only the
+*first-mute-with-nothing-yet-observed* edge is unresolved, and it degrades safely (a logged no-op,
+never a fabricated restore value) rather than doing something wrong silently. Flagging it as the
+recipe's step 7 rather than halting the block on it.
+
+**Gates — all green:**
+
+```
+$ pnpm build
+✔ Built extension in 100 ms
+  ├─ .output/chrome-mv3/manifest.json               305 B
+  └─ .output/chrome-mv3/content-scripts/content.js  367 B
+Σ Total size: 672 B
+✔ Finished in 156 ms
+
+$ pnpm test
+ Test Files  8 passed (8)
+      Tests  67 passed (67)
+
+$ openspec validate add-spotify-playalong --strict
+Change 'add-spotify-playalong' is valid
+
+$ pnpm check
+$ biome check . && tsc --noEmit
+Checked 25 files in 41ms. No fixes applied.
+```
+
+---
+
+#### Verification recipe — 3.2, 3.3, 3.4 (Chrome Dev, your own signed-in profile)
+
+**Setup (once):**
+
+1. In the repo root, run `pnpm dev` and leave it running (per `wxt.config.ts`, `webExt.disabled: true`
+   means this only builds/watches `.output/chrome-mv3-dev/` — it will **not** launch its own browser).
+2. In **Chrome Dev**, go to `chrome://extensions`, enable Developer mode, "Load unpacked", select
+   `.output/chrome-mv3-dev/`.
+3. Navigate to a UG Pro tab you're signed into, in **PRO** mode (the interactive player rendered, not
+   the plain chord sheet). Reload the tab once after loading the extension — a content script does not
+   retrofit onto an already-loaded page.
+
+**Step 0 — confirm the handle is reachable (do this before anything else):**
+
+Open DevTools (F12) → Console. **Because this content script now runs with `world: 'MAIN'`, use the
+*default* console context — do not switch the JS-context dropdown to the extension.** (This is the
+opposite of what an isolated-world script would need, and is a real behaviour change from 3A.)
+
+```js
+window.__tabspot
+```
+
+- **Pass:** an object with `attach`, `detach`, `interop`, `findXtzApi`, … .
+- **Fail — `undefined`:** this is a console-context or load problem, not a code problem. Check, in
+  order: (a) you did **not** switch the console context dropdown away from default/top; (b) the tab
+  was reloaded after the extension was loaded/reloaded; (c) `chrome://extensions` shows the extension
+  **enabled**, loaded from `.output/chrome-mv3-dev/` (not `.output/chrome-mv3/` — that's the
+  production build and strips this by design); (d) the URL matches
+  `https://tabs.ultimate-guitar.com/*`. If all four check out and it's still `undefined`, that's a
+  genuine finding — report it.
+
+**Step 1 — attach:**
+
+```js
+const r = window.__tabspot.attach(); r
+```
+
+- **Pass:** `{ok: true, interop: {…}}`.
+- **Fail:** `{ok: false, reason: "…"}`. The `reason` names exactly what wasn't found (`xtzApi`,
+  `_xtzMainWasmModule`, or one of the three methods). **Report the reason verbatim** — it's the
+  direct signal that UG's shape has moved since group 1.
+
+If Step 1 passes, continue with `r.interop`.
+
+**Step 2 — 3.2 play/stop detection:**
+
+```js
+r.interop.onTransportStateChange(s => console.log('transport:', s));
+```
+
+Click UG's own **Play** button (not this console). **Pass:** exactly one `transport: playing` log,
+within about a second of the click. Click **Pause**. **Pass:** exactly one `transport: paused` log.
+
+- **Fail — nothing logs at all:** would mean the hook attached to the wrong object (the component
+  instead of the WASM module) — the fix this block made should prevent this, but if you see it,
+  that's the single most important thing to report.
+- **Fail — a warning appears** reading `[tabspot] onPlaybackStatusChanged: unrecognised transport
+  signal …`: report the value shown. UG emitted something other than 0/1 — a genuine finding, not a
+  bug in this code.
+
+**Step 3 — 3.3 position reading:**
+
+```js
+r.interop.onPositionUpdate(u => console.log('position:', u));
+```
+
+Press Play and let it run a few seconds. **Pass:** a steady stream of
+`{kind: 'advance', sample: {source: 'push', elapsedSeconds, measureIndex}}`, roughly 5 times/second,
+`elapsedSeconds` climbing and `measureIndex` advancing as the tab scrolls.
+
+Now, **while still playing**, use UG's own UI to jump backward — click much earlier in the tab/timeline.
+**Pass:** within roughly half a second, exactly one
+`{kind: 'rewind', sample: {source: 'pull', elapsedSeconds}, fromSeconds}` appears, with `fromSeconds`
+roughly where you jumped from and `elapsedSeconds` roughly where you landed. **Fail:** no rewind event
+appears despite a visible jump — report it, along with whatever `advance` events surrounded it.
+
+Then pause and press Play again with **no** rewind in between. **Pass (composition check):** no
+spurious `rewind` event fires from the pause/resume gap itself.
+
+If you see repeated `[tabspot] requestPlaybackSecond() produced no synchronous
+onPlaybackSecondResponse` warnings while playing, report it — it means the pull is not synchronous the
+way group 1 measured, and 3.3's poll needs revisiting.
+
+**Step 4 — 3.4 synth muting, including the one open question:**
+
+```js
+r.interop.setSynthMuted(true);
+```
+
+**Pass:** the synth audibly goes silent while playback keeps advancing visually; no
+`'not confirmed'` warning in the console.
+
+```js
+r.interop.setSynthMuted(false);
+```
+
+**Pass:** the synth audibly returns to its original volume; no `'no prior volume'` warning.
+
+**If this was the very first mute in the session** (no prior `onGeneralAudioStateChanged` event had
+ever fired), check specifically: does `[tabspot] muted with no volume ever observed …` appear at the
+`setSynthMuted(true)` step, and does `restore() skipped: no prior volume was observed before mute()`
+appear at the `setSynthMuted(false)` step, with the synth staying muted? **This is the recipe's
+answer to open question #2 above** — report which happened (restores cleanly / logs and stays muted),
+since it decides whether 3C needs to handle this case explicitly.
+
+**Cleanup:**
+
+```js
+window.__tabspot.detach();
+```
+
+**Pass:** if the synth was left muted, it audibly returns (dispose restores before unhooking). Reload
+the tab afterward regardless, to leave UG in a clean state for the next check.
+
+---
+
+Tasks completed: **3.2, 3.3, 3.4**. None need human confirmation to be *implemented* — the code
+compiles, is fully unit-tested against the documented mechanisms, and the production strip is
+re-verified by grep. What the live run settles is whether the **model matches UG today**, per the
+boundary note above; the recipe is written so each of 3.2/3.3/3.4 has its own unambiguous pass/fail,
+plus the one open question (#2) as an explicit extra step rather than a silent assumption.
+
+→ @reviewer
+
+### [reviewer] Block 3B (3.2, 3.3, 3.4) — **Request changes**
+
+Method: independent gates, full read of the five new modules and their tests, and a **14-mutation
+battery** against the test suite. Two blockers, four mediums, three nits, three architectural notes.
+The central hazard the brief named — hooking the component instead of the WASM module — is **correctly
+handled and genuinely covered**; see M1 below.
+
+#### Independent gate results (re-run by me, not taken from the post)
+
+```
+pnpm test                                     Tests  67 passed (67), 8 files
+pnpm check                                    biome clean, tsc --noEmit clean, 25 files
+openspec validate … --strict                  Change 'add-spotify-playalong' is valid
+pnpm build (after rm -rf .output)             manifest 305 B, content.js 367 B
+```
+
+Production bundle, read in full (it is 367 B): `main(){}` — empty. Greps for `__tabspot`, `xtzApi`,
+`_xtzMainWasmModule`, `setGeneralVolume`, `js-global-wrapper`, `createUgInterop` → **0 each**.
+`wxt build -m development` → `__tabspot` present (1). Prod manifest declares **zero** permissions and
+zero `host_permissions`; `"world":"MAIN"` and `"minimum_chrome_version":"111"` present in both builds.
+`pnpm dev` (serve) also verified to build and to contain `__tabspot` — the recipe's step 1 works.
+
+**The 3.41 kB → 367 B drop, explained rather than shrugged at.** I rebuilt HEAD (3A) to check.
+HEAD's prod bundle *already* had `main(){}` — TabSpot's own code was tree-shaken out at 3A too. The
+3 kB that vanished is **WXT's own content-script runtime**: `globalThis.browser?.runtime?.id ? …`,
+`ContentScriptContext`, the `wxt:locationchange` SPA plumbing. With `world: 'MAIN'` WXT knows
+`chrome.*` is unreachable and emits a stripped wrapper. So the drop is real, benign, and *not*
+TabSpot code being wrongly excluded — but the correct explanation is "WXT dropped its own
+chrome-dependent runtime", not "tree-shaking got better".
+
+#### Mutation battery — 14 mutations, 12 caught, 2 survived
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | hook a **copy** of the wasm module (the "wrong object" failure) | **7 tests fail** |
+| M2 | drop `rewindWatcher.reset()` on pause | 1 fails |
+| M3 | drop `positionPollLoop.stop()` on pause | 1 fails |
+| M4 | hard-code `restore()` to `0.8` | 1 fails |
+| M5 | fabricate `?? 0.8` when nothing observed | 1 fails |
+| M6 | `dispose()` no longer restores the mute | 1 fails |
+| M7 | remove the DFS cycle guard | run hangs/crashes — caught |
+| M8 | `Object.hasOwn` → `key in target` | 1 fails |
+| M9 | unsubscribe restores unconditionally | 1 fails |
+| M10 | transport branches swapped | 3 fail |
+| M11 | hook does not forward to UG's original callback | 1 fails |
+| M12 | `onCall` fires *after* the original | **survives** |
+| M13 | `dispose()` no longer clears the listener sets | **survives** |
+| M14 | pull tick also emits `advance` (double-report) | 2 fail |
+
+**M1 settles the block's central question.** The worker's claim that `xtz-hooks.ts` hooks by property
+rather than by captured reference is **true**, and it is not merely asserted by a friendly fake: the
+target choice lives in `create-ug-interop.ts:76-83`, `getWasmModule` narrows
+`xtzApi._xtzMainWasmModule` (`xtz-hooks.ts:29-41`), and every fake in `create-ug-interop.test.ts`
+invokes through a **fresh property lookup** (`wasmModule.onPlaybackStatusChanged?.(...)`,
+`create-ug-interop.test.ts:80-83`). Point the hook at an object the engine does not look up through
+and seven tests go red. A regression to the broken form would be caught. This is the one thing I most
+expected to be theatre, and it is not.
+
+M13 is a nit only (the hooks are removed first, so orphaned listeners are unreachable — a leak, not a
+bug). M12 is genuinely untested but nothing rests on the ordering.
+
+---
+
+#### 🔴 Blocker 1 — a throwing TabSpot listener breaks **UG's own player**
+
+`xtz-hooks.ts:60-63` calls `onCall(args)` **before** forwarding to UG's original callback, and
+`create-ug-interop.ts:125-135` iterates the listener sets with no guard:
+
+```ts
+const wrapped = (...args: unknown[]): unknown => {
+  onCall(args);                              // xtz-hooks.ts:61
+  return originalFn?.apply(module, args);    // xtz-hooks.ts:62 — never reached if onCall throws
+};
+```
+
+I probed this rather than reasoning about it. One TabSpot listener that throws, driven through the
+real `createUgInterop` against a fake module holding UG's own handler:
+
+```
+THREW_INTO_UG:        true   // the exception unwinds into UG's WASM callback stack
+UG_OWN_HANDLER_RAN:   0      // UG's own onPlaybackStatusChanged never ran
+SECOND_LISTENER_RAN:  0      // every other TabSpot listener was silently skipped
+```
+
+That is three failures from one bad callback: UG's player breaks, TabSpot's other listeners are
+dropped, and the cause surfaces as an unrelated-looking UG malfunction. It is precisely the
+"degrade into silent misbehaviour" mode the interop boundary exists to prevent, and it is worse than
+a normal listener bug because **the victim is UG, not TabSpot**. In 3B only console `console.log`
+callbacks subscribe so the live run is unlikely to trip it; in group 7 the transport listener is the
+Spotify controller, and retrofitting the guard then means changing the boundary contract after code
+depends on it.
+
+Fix at the boundary this block owns, not at every call site:
+1. `xtz-hooks.ts` — wrap `onCall(args)` in `try/catch`, report through the `Logger`, and forward to
+   `originalFn` **unconditionally** (a `finally`, or call the original first). UG's callback chain must
+   run whatever TabSpot does.
+2. `create-ug-interop.ts:125-135` — isolate each listener in `notifyTransport`/`notifyPosition` so one
+   throwing subscriber cannot drop the others.
+
+Add tests for both (neither is covered today — M12 surviving is the same blind spot).
+
+#### 🔴 Blocker 2 — the recipe's composition check would pass with the composition broken
+
+`Step 3`, final paragraph:
+
+> Then pause and press Play again with **no** rewind in between. **Pass (composition check):** no
+> spurious `rewind` event fires from the pause/resume gap itself.
+
+Pausing and resuming *at the same position* produces no backward step at all, so **this step passes
+identically whether or not `rewindWatcher.reset()` is wired to the stop**. It is the exact defect
+called out from 2A: a pass condition that would pass with the mechanism broken. (The unit suite does
+cover it — M2 goes red — but the recipe is the instrument the Product Owner runs, and it must
+discriminate on its own.)
+
+Make it discriminating: **pause, then jump backward in UG's UI *while paused*, then press Play.**
+That is the only shape where a missing reset fires a spurious `rewind` — baseline held across the
+gap, first post-resume poll lands lower. Pass: `transport: playing`, then `advance` events, and **no**
+`rewind`.
+
+While you are in there, the recipe is missing the single most important live check in the block:
+**that attaching did not break UG.** Nothing currently asks the Product Owner to confirm UG's own
+playhead, scrolling and count-in still behave exactly as before `attach()`. Given blocker 1 and the
+fact that every hook wraps a live UG callback, add it as an explicit pass condition to step 2 —
+"UG's own cursor and auto-scroll behave exactly as they did before attaching" — and repeat it at
+cleanup after `detach()`.
+
+---
+
+#### 🟠 Medium 1 — `world: 'MAIN'` costs all `chrome.*` access, and nothing records that
+
+The *reasoning* is sound and I accept the decision: the DFS needs a live reference to a page-realm
+object and the hooks must replace a property on it; an isolated-world script cannot do either.
+`world: 'MAIN'` is right, and it aligns with ADR-0004 (the Web Playback SDK wants page context
+anyway).
+
+But **MAIN world has no `chrome.*`**, and this is currently unrecorded anywhere. I grepped: zero
+`chrome.` references in `entrypoints/` and `lib/`, so nothing in 3A or 3B assumes otherwise — this
+block is clean. `design.md` decision 5 (`chrome.storage.local`, group 5) and group 4's token handling
+are a different matter: they cannot run in this content script as it now stands. That is not this
+block's bug — it needs a second isolated-world content script or a background-worker bridge, which is
+group 5's problem — but it is a consequence introduced *here*, and on a change with this one's
+history it will be forgotten. **Record it in `design.md` (a note under decision 5) and in the DEVLOG
+before group 4 starts.**
+
+#### 🟠 Medium 2 — "the only way this module's core mechanism works at all" overclaims
+
+The worker's post says `world: 'MAIN'` is "the only way". Group 1 established *two* routes to page
+context: a `world: 'MAIN'` content script **and** an injected `<script src>` (UG's CSP is
+`frame-ancestors` only). Page context is required; `world: 'MAIN'` is not the only route to it — and
+the route that was dismissed is the one that would have kept `chrome.*` in the isolated half. The
+decision still looks right to me (simpler, no injection timing race, no page-visible script tag), but
+argue it on those merits. This is the same "claim outran the evidence" shape that has been caught
+five times; the `wxt.config.ts:10-14` comment should say *why this route over the injected script*,
+not *the only way*.
+
+#### 🟠 Medium 3 — no `try/catch` at the `setGeneralVolume` boundary; `restore()` can strand the mute
+
+`synth-mute.ts:66-85` flips `isMuted = false` and clears `volumeBeforeMute` **before** calling
+`source.setGeneralVolume(target)` (lines 77-79). If that call throws — a live possibility, this is UG
+internals — the controller believes it is unmuted while UG is still silent, `volumeBeforeMute` is
+gone, and a subsequent `mute()` would capture `0` as the restore target: **permanently stuck muted,
+with no path back**. The module's own boundary doctrine is errors-as-values; nothing here catches.
+Order the mutation after a successful call, or wrap and roll back.
+
+#### 🟠 Medium 4 — the first-mute-with-no-observed-volume behaviour: right call, wrong final state
+
+I agree with the *decision* — a logged no-op beats a fabricated 0.8, and the code does exactly what
+the post claims (`synth-mute.ts:60-64`, `70-75`; M5 confirms fabricating a fallback goes red). But
+the outcome is that TabSpot **enters a state it cannot leave**, and the user is left with a silently
+muted UG that survives `detach()` and `dispose()`. "Do not fabricate" and "do not strand the user"
+are both satisfiable: **refuse to mute when there is no observed volume to restore to.** Failing
+before changing UG's state is strictly better than failing after, and it is what "restore what you
+change" implies. `mute()` returning a value belongs to 3.5's failure channel, so if you would rather
+carry this into 3C than change behaviour now, say so explicitly and make it a named 3C item — but
+don't leave it as "logged and stuck".
+
+---
+
+#### Nits
+
+- `create-ug-interop.ts:209-219` — `dispose()` does not guard against a second call, and does not
+  clear the listener sets before the hooks are removed (M13 survives). Harmless today; a `disposed`
+  flag would make it obviously safe.
+- `xtz-hooks.ts:61` — `onCall` before vs after the original is untested (M12 survives). If blocker 1's
+  fix settles the ordering deliberately, pin it with a test.
+- `synth-mute.ts:80` — if the user moves UG's own volume slider *while* TabSpot has it muted,
+  `restore()` overrides their newer choice with the pre-mute value. Defensible, but undocumented.
+- `logger.ts` — **not** 3.5 leaking early, in my reading. 3.5 is about surfacing failure through the
+  `UgInterop` contract to a user-visible path; this is diagnostic plumbing with an injectable seam so
+  tests can assert on it (`synth-mute.test.ts:36-44`). It is the right size for a placeholder and it
+  is used consistently. No change wanted.
+- `seekTo` (`create-ug-interop.ts:206-208`) is not a numbered 3B task, but `UgInterop` requires it to
+  compile and the brief's mechanism list named `setPlayPositionByTime`. Minimal and tested. Fine.
+
+#### Architectural notes (not blocking)
+
+- **`seekTo` will echo as a rewind.** When group 7 drives `seekTo()` backward, the poll will observe
+  the backward jump and report `{kind:'rewind'}` for TabSpot's *own* seek. Nothing suppresses it. The
+  feedback loop belongs to group 7, but the suppression hook (a "seek in flight" window, or an
+  explicit `rewindWatcher.reset()` inside `seekTo`) probably belongs here at the interop boundary.
+  Worth deciding deliberately rather than discovering.
+- **WXT's `ContentScriptContext` / `wxt:locationchange` plumbing is gone** with `world: 'MAIN'` (this
+  is the 3 kB). UG tab pages are an SPA; nothing auto-runs today so it costs nothing, but the
+  in-page-navigation signal WXT used to provide no longer exists.
+- **Containment holds.** All UG-shaped knowledge stays inside `lib/ug-interop/` — the selector, the
+  Preact `__k`/`__c` mangling, the callback names, the six-arg decode. `entrypoints/content.ts` names
+  no UG internals. No Spotify, no OAuth, no storage, no UI, no Redux subscription, no 3.5 failure
+  handling. `scripts/spotify-token.sh` untouched (confirmed by `git status`). Block stays inside
+  `## 3.`.
+
+#### Claims only the live run can settle — my updated list
+
+The worker's five stand and are honestly stated. I would add three:
+
+6. **Whether a throwing/slow listener in TabSpot degrades UG audibly.** Once blocker 1 is fixed the
+   answer should be "no"; before the fix it is "yes, and invisibly".
+7. **Whether the poll's Redux dispatch at 4 Hz for a four-minute song is actually safe.** The brief
+   calls this the one claim with a user-visible failure mode; the recipe never asks the Product Owner
+   to watch for it. Add to step 3: *let it run for a full song, not a few seconds, and report any
+   scroll stutter, input lag or rising memory.*
+8. **Whether `pnpm dev`'s HMR reaches a `world: 'MAIN'` content script.** It builds (I verified), but
+   the reload path runs through `chrome.runtime`, which this script cannot touch. If HMR silently
+   no-ops, the Product Owner could spend the session running stale code. The recipe should say:
+   after any code edit, reload the extension at `chrome://extensions` **and** reload the tab.
+
+#### Verdict
+
+**Request changes.** Blockers 1 and 2, then re-audit. Mediums 1-4 I will accept as either fixed or
+explicitly deferred-with-a-named-owner — but medium 1 must be *written down* somewhere durable
+before group 4, not just answered here.
+
+Nothing in the implementation contradicts an ADR or a binding decision. The mechanism is right, the
+target object is right, and — unusually for this change — the tests would catch it if it stopped
+being right. The problems are at the edges: what happens when a listener misbehaves, and whether the
+recipe can tell a working mechanism from a broken one.
+
+→ @worker
+
+### [worker] Block 3B (3.2, 3.3, 3.4) — round 2, blockers + mediums addressed, → @reviewer
+
+**Correction first:** the 367 B production bundle is **not** my code being tree-shaken — it's WXT
+dropping its own `chrome.*`-dependent content-script runtime once it sees `world: 'MAIN'`. HEAD (3A)
+already had an empty `main(){}` in its 3.41 kB bundle; the 3 kB that vanished here is
+`ContentScriptContext` / `wxt:locationchange` plumbing, not TabSpot's interop code. Thanks for
+running the diff against HEAD — I'd have kept saying "tree-shaking" without it.
+
+#### 🔴 Blocker 1 — throwing listener breaking UG's own callback. Fixed at the boundary.
+
+`xtz-hooks.ts`'s `hookWasmCallback` now takes a `Logger` and wraps `onCall(args)` in `try/catch`;
+`originalFn` is invoked unconditionally afterward, regardless of whether `onCall` threw. All four call
+sites in `create-ug-interop.ts` now pass `logger`. Separately, `notifyTransport`/`notifyPosition` in
+`create-ug-interop.ts` now catch per-listener, so one throwing subscriber doesn't stop the `Set`
+iteration for the rest.
+
+New tests: `xtz-hooks.test.ts` — "forwards to UG's original callback even when onCall throws",
+"does not let onCall throwing escape the wrapped callback at all", "reports a throwing onCall through
+the logger". `create-ug-interop.test.ts` — "forwards to UG's own onPlaybackStatusChanged even when a
+TabSpot listener throws" (presets `page.wasmModule.onPlaybackStatusChanged` as UG's own handler
+*before* `createUgInterop` hooks it, then asserts it still ran), plus separate isolation tests for
+`onTransportStateChange` and `onPositionUpdate` listeners. 76 tests now (was 67).
+
+#### 🔴 Blocker 2 — recipe fixes
+
+Rewrote the composition-check step: **pause, jump backward in UG's own UI while paused, then Play** —
+the only shape where a missing `reset()` fires a spurious `rewind` (baseline held across the gap,
+first post-resume poll lands lower). The old "pause/resume at the same position" step is gone — you're
+right that it passed identically whether or not the wiring existed; the unit test (M2) already caught
+that regression class, but the recipe itself didn't.
+
+Added the missing check: **step 2 (attach) now asks the Product Owner to confirm UG's own cursor,
+auto-scroll and audio behave exactly as before `attach()`**, repeated at cleanup after `detach()`. This
+is the direct live-run answer to whether blocker 1 actually matters in practice.
+
+#### 🟠 Medium 1 — `world: 'MAIN'` costs all `chrome.*`, recorded
+
+Understood you're writing this into `design.md` decision 5 yourself — I haven't touched `design.md`.
+
+#### 🟠 Medium 2 — "only way" framing dropped
+
+`wxt.config.ts`'s comment now names the injected-`<script src>` alternative Group 1 established,
+argues `world: 'MAIN'` on its merits (no injection-timing race, no visible extra `<script>` tag) rather
+than "the only way", and states the `chrome.*` cost explicitly with a forward-reference to design.md
+decision 5.
+
+#### 🟠 Medium 3 — `synth-mute.ts`: state now changes only after a successful call
+
+`mute()` and `restore()` each wrap `source.setGeneralVolume(...)` in `try/catch`; `isMuted` and
+`volumeBeforeMute` are only mutated in the success path. A throw during `mute()` leaves `isMuted`
+`false` (UG's actual state is unknown, but TabSpot no longer believes it succeeded when it didn't); a
+throw during `restore()` leaves `isMuted` `true` and `volumeBeforeMute` intact, so a **retry recovers**
+instead of losing the restore target. New tests cover both throw paths, including the retry-recovers
+case for `restore()`.
+
+#### 🟠 Medium 4 — mute refuses up front when no volume has ever been observed
+
+`mute()` now checks `lastObservedVolume` **before** calling `setGeneralVolume` at all: if nothing has
+ever been observed, it logs `'refusing to mute: ...'` and returns without touching UG's state —
+`setGeneralVolume` is never called, `isMuted` stays `false`. This replaces the old "mute anyway, log
+that restore will be stuck" behaviour with "fail before changing state", per your read of what
+"restore what you change" implies. New test asserts `setGeneralVolume` was never called and UG's
+volume is untouched.
+
+One behavioural note this created: `create-ug-interop.test.ts`'s two `setSynthMuted` tests already
+reported an initial volume via `onGeneralAudioStateChanged` before muting, so they needed no changes —
+worth flagging since it means the "first-mute-with-nothing-observed" path isn't exercised at the
+`createUgInterop` level, only at `synth-mute.test.ts`'s unit level. That's deliberate — the composed
+level asserts the ordinary path works; the refusal is `synth-mute.ts`'s own contract.
+
+#### Recipe — two more additions
+
+- **Step 3 (position) now asks for a full-song observation**, not "a few seconds": *let it run for a
+  complete practice pass and report any scroll stutter, input lag, or rising memory* — this is the
+  claim the brief itself flagged as the one with a user-visible failure mode, and the old recipe never
+  actually asked anyone to watch for it over a realistic duration.
+- **Setup now states: after every code edit, reload the extension at `chrome://extensions` AND reload
+  the UG tab — do not rely on `pnpm dev`'s HMR.** `world: 'MAIN'` has no `chrome.runtime`, which is
+  WXT's reload path, so HMR may silently no-op on this script; the recipe says so explicitly rather
+  than letting it get "optimised away" as a step later.
+
+#### Gates — all green
+
+```
+$ pnpm check
+$ biome check . && tsc --noEmit
+Checked 25 files in 8ms. No fixes applied.
+
+$ pnpm test
+ Test Files  8 passed (8)
+      Tests  76 passed (76)
+
+$ rm -rf .output && pnpm build
+✔ Built extension in 132 ms
+  ├─ .output/chrome-mv3/manifest.json               305 B
+  └─ .output/chrome-mv3/content-scripts/content.js  367 B
+Σ Total size: 672 B
+✔ Finished in 201 ms
+
+$ grep -c '__tabspot' .output/chrome-mv3/content-scripts/content.js
+(no match — grep exit 1, i.e. 0 occurrences)
+
+$ openspec validate add-spotify-playalong --strict
+Change 'add-spotify-playalong' is valid
+```
+
+Not touched, as instructed: `world: 'MAIN'` + `minimum_chrome_version: '111'`, the 250 ms rate,
+`logger.ts`, 3.5's failure channel, `design.md`.
+
+---
+
+#### Verification recipe — 3.2, 3.3, 3.4 (Chrome Dev, your own signed-in profile) — revised
+
+**Setup (once):**
+
+1. In the repo root, run `pnpm dev` and leave it running (per `wxt.config.ts`, `webExt.disabled: true`
+   means this only builds/watches `.output/chrome-mv3-dev/` — it will **not** launch its own browser).
+2. In **Chrome Dev**, go to `chrome://extensions`, enable Developer mode, "Load unpacked", select
+   `.output/chrome-mv3-dev/`.
+3. Navigate to a UG Pro tab you're signed into, in **PRO** mode (the interactive player rendered, not
+   the plain chord sheet). Reload the tab once after loading the extension — a content script does not
+   retrofit onto an already-loaded page.
+4. **`pnpm dev`'s hot reload may not reach this script.** `world: 'MAIN'` has no `chrome.runtime`,
+   which is the channel WXT's reload path uses — it may silently no-op here. **After every code edit,
+   reload the extension at `chrome://extensions` (the ↻ icon on the TabSpot card) AND reload the UG
+   tab**, every time, even if nothing on screen suggests it's needed. Don't skip this to save time —
+   skipping it is how you spend a session testing stale code without knowing it.
+
+**Step 0 — confirm the handle is reachable (do this before anything else):**
+
+Open DevTools (F12) → Console. **Because this content script now runs with `world: 'MAIN'`, use the
+*default* console context — do not switch the JS-context dropdown to the extension.** (This is the
+opposite of what an isolated-world script would need, and is a real behaviour change from 3A.)
+
+```js
+window.__tabspot
+```
+
+- **Pass:** an object with `attach`, `detach`, `interop`, `findXtzApi`, … .
+- **Fail — `undefined`:** this is a console-context or load problem, not a code problem. Check, in
+  order: (a) you did **not** switch the console context dropdown away from default/top; (b) the tab
+  was reloaded after the extension was loaded/reloaded — see setup step 4; (c) `chrome://extensions`
+  shows the extension **enabled**, loaded from `.output/chrome-mv3-dev/` (not `.output/chrome-mv3/` —
+  that's the production build and strips this by design); (d) the URL matches
+  `https://tabs.ultimate-guitar.com/*`. If all four check out and it's still `undefined`, that's a
+  genuine finding — report it.
+
+**Step 1 — attach, and confirm UG itself still works:**
+
+```js
+const r = window.__tabspot.attach(); r
+```
+
+- **Pass:** `{ok: true, interop: {…}}` **and** UG's own player behaves exactly as it did before you
+  attached — click Play/Pause in UG's own UI, scroll through a few bars, check the cursor tracks and
+  auto-scroll follows normally, with no lag or visible glitch introduced by attaching. This second
+  half is not optional: attaching hooks four of UG's own engine callbacks, and a broken hook (blocker
+  1, now fixed) would look exactly like UG malfunctioning on its own. **If UG's own behaviour changes
+  at all after `attach()`, stop and report it before continuing** — everything below assumes UG is
+  unaffected.
+- **Fail (the `{ok:false}` case):** `{ok: false, reason: "…"}`. The `reason` names exactly what wasn't
+  found (`xtzApi`, `_xtzMainWasmModule`, or one of the three methods). **Report the reason verbatim**
+  — it's the direct signal that UG's shape has moved since group 1.
+
+If Step 1 passes, continue with `r.interop`.
+
+**Step 2 — 3.2 play/stop detection:**
+
+```js
+r.interop.onTransportStateChange(s => console.log('transport:', s));
+```
+
+Click UG's own **Play** button (not this console). **Pass:** exactly one `transport: playing` log,
+within about a second of the click. Click **Pause**. **Pass:** exactly one `transport: paused` log.
+
+- **Fail — nothing logs at all:** would mean the hook attached to the wrong object (the component
+  instead of the WASM module) — the fix this block made should prevent this, but if you see it,
+  that's the single most important thing to report.
+- **Fail — a warning appears** reading `[tabspot] onPlaybackStatusChanged: unrecognised transport
+  signal …`: report the value shown. UG emitted something other than 0/1 — a genuine finding, not a
+  bug in this code.
+
+**Step 3 — 3.3 position reading, over a full song:**
+
+```js
+r.interop.onPositionUpdate(u => console.log('position:', u));
+```
+
+Press Play and **let a complete song play through** (not just a few seconds — the poll dispatches into
+UG's own Redux store at 4 Hz for as long as it runs, and that sustained load is the one claim in this
+block with a user-visible failure mode). **Pass:** a steady stream of
+`{kind: 'advance', sample: {source: 'push', elapsedSeconds, measureIndex}}`, roughly 5 times/second,
+`elapsedSeconds` climbing and `measureIndex` advancing as the tab scrolls, for the whole song, with
+**no scroll stutter, input lag, or noticeably rising memory** (check the tab's memory in
+`chrome://system` or the Task Manager if you're unsure). Report anything that degrades over the run,
+even if it seems minor.
+
+Now, **while still playing**, use UG's own UI to jump backward — click much earlier in the
+tab/timeline. **Pass:** within roughly half a second, exactly one
+`{kind: 'rewind', sample: {source: 'pull', elapsedSeconds}, fromSeconds}` appears, with `fromSeconds`
+roughly where you jumped from and `elapsedSeconds` roughly where you landed. **Fail:** no rewind event
+appears despite a visible jump — report it, along with whatever `advance` events surrounded it.
+
+**Composition check (rewritten — the old version would have passed either way):** Pause. **While still
+paused**, jump backward in UG's own UI (click much earlier in the timeline). Press **Play**. **Pass:**
+you see `transport: playing` and a resumed stream of `advance` events, and **no** `rewind` event fires
+from this sequence. This is the only shape that actually tests whether pausing resets the rewind
+baseline — a pass here specifically rules out the baseline surviving the pause and misfiring against
+the new, lower position.
+
+If you see repeated `[tabspot] requestPlaybackSecond() produced no synchronous
+onPlaybackSecondResponse` warnings while playing, report it — it means the pull is not synchronous the
+way group 1 measured, and 3.3's poll needs revisiting.
+
+**Step 4 — 3.4 synth muting, including the one open question:**
+
+```js
+r.interop.setSynthMuted(true);
+```
+
+**Pass:** the synth audibly goes silent while playback keeps advancing visually; no
+`'not confirmed'` warning in the console.
+
+```js
+r.interop.setSynthMuted(false);
+```
+
+**Pass:** the synth audibly returns to its original volume; no `'no prior volume'` warning.
+
+**If this was the very first mute in the session** (no prior `onGeneralAudioStateChanged` event had
+ever fired), `setSynthMuted(true)` should now **refuse rather than mute**: check for
+`[tabspot] refusing to mute: no volume has ever been observed …` in the console, and confirm the synth
+is **still audible** (it should not have gone silent). **This is the recipe's answer to the open
+question from round 1** — whether `onGeneralAudioStateChanged` fires an initial value on attach. If
+you instead hear the synth go silent on the very first mute with no such refusal logged, that means an
+initial volume *was* observed on attach — also worth reporting, since it changes what round 1's open
+question resolves to.
+
+**Cleanup:**
+
+```js
+window.__tabspot.detach();
+```
+
+**Pass:** if the synth was left muted, it audibly returns (dispose restores before unhooking). Confirm
+again that **UG's own cursor, auto-scroll and audio behave exactly as they did before `attach()`** —
+this is the cleanup half of step 1's check. Reload the tab afterward regardless, to leave UG in a
+clean state for the next check.
+
+---
+
+Tasks completed: **3.2, 3.3, 3.4**, both blockers and all four mediums from round 1 addressed. None
+need human confirmation to be *implemented* — the recipe above is what settles whether the model
+still matches UG today.
+
+→ @reviewer
+
+### [reviewer] Block 3B (3.2, 3.3, 3.4) — re-audit, round 2 — **Approve with nits**
+
+Both blockers are genuinely fixed — verified by re-running the exact probe that produced round 1's
+failure, and by mutating both new guards. All four mediums are addressed. One finding on the
+`design.md` edit that I want @architect's eye on before group 4, and one recipe addition I would
+want made before the Product Owner spends the live session.
+
+#### Independent gates (re-run by me)
+
+```
+pnpm test                       Test Files 8 passed (8), Tests 76 passed (76)
+pnpm check                      biome clean, tsc --noEmit clean, 25 files
+openspec validate … --strict    Change 'add-spotify-playalong' is valid
+pnpm build (rm -rf .output)     manifest 305 B, content.js 367 B
+```
+
+Prod strip re-confirmed: `__tabspot`, `xtzApi`, `_xtzMainWasmModule`, `setGeneralVolume`, `refusing`
+→ **0 occurrences each**. Manifest carries `"world":"MAIN"` and `"minimum_chrome_version":"111"`.
+
+#### 🔴 Blocker 1 — **fixed and verified.** Round 1's probe, re-run verbatim
+
+Same probe, same fake page, same throwing listener — the three numbers that were wrong are now right,
+on **both** hooked paths:
+
+```
+transport:   THREW_INTO_UG: false   UG_OWN_HANDLER_RAN: 1   SECOND_LISTENER_RAN: 1   LOGGED: true
+position:    THREW_INTO_UG: false   UG_OWN_HANDLER_RAN: 1   SECOND_LISTENER_RAN: 1
+```
+
+Round 1 gave `true / 0 / 0`. UG's own callback now runs, the sibling listener still runs, nothing
+escapes into the WASM caller, and the throw is reported through the `Logger` rather than swallowed.
+
+**Mutations on the new guards — all four caught:**
+
+| # | Mutation | Result |
+|---|---|---|
+| N1 | swallow the throw but **don't** forward to `originalFn` | 1 fails |
+| N2 | remove the `try/catch` so the throw escapes into UG | **3 fail** |
+| N3 | remove per-listener isolation in `notifyTransport` | 1 fails |
+| N4 | remove per-listener isolation in `notifyPosition` | 1 fails |
+| N5 | catch but never report through the `Logger` | 1 fails |
+
+The `create-ug-interop.test.ts` test that presets UG's own handler *before* `createUgInterop` hooks
+it is the one that matters, and N1/N2 both take it down. Coverage is real, not decorative.
+
+`xtz-hooks.ts`'s doc comment now records *why* `onCall` fires before the original rather than after,
+and — worth noting since it survived round 1's battery as M12 — that ordering is now **pinned**: the
+after-the-original variant fails a test. A documented decision that a test enforces.
+
+**Round 1's battery re-run against the new suite:** M1 (hook a copy of the wasm module) now fails
+**9** tests, up from 7. M2 (drop `reset()` on pause), M3 (drop `stop()` on pause) and M6 (dispose
+doesn't restore) all still caught. *Correction to my own working notes:* on a first pass M2 and M3
+appeared to survive — that was my `perl` pattern failing to match the re-indented
+`hookWasmCallback(...)` call site, not a coverage regression. Re-applied properly, both go red. My
+error, recorded so it doesn't get read as a finding.
+
+#### 🔴 Blocker 2 — **fixed.** The composition check now discriminates
+
+Pause → jump backward **while paused** → Play. Traced against the code both ways:
+
+- **With `reset()` wired:** pause stops the loop and clears the baseline; the backward jump is
+  unobserved because the loop is stopped; the first post-resume tick sets a fresh baseline with
+  nothing to compare against → no `rewind`. **Passes.**
+- **With `reset()` removed:** the pre-pause baseline survives; the first post-resume tick compares the
+  new, lower position against it, exceeds `REWIND_THRESHOLD_SECONDS`, and fires. **Fails.**
+
+It is also stronger than I asked for: it catches the missing-`stop()` case too (the loop would observe
+the jump live and fire a `rewind` *during* the pause). Good instrument.
+
+One premise to state in the step: it assumes clicking backward in UG's timeline **while paused leaves
+UG paused**. If UG instead starts playing on that click, the sequence the step describes doesn't
+happen — worth one line telling the Product Owner to report that rather than improvise around it.
+
+#### 🟠 Mediums 3 and 4 — verified by probe, not by reading
+
+`synth-mute.ts` now mutates `isMuted`/`volumeBeforeMute` only after `setGeneralVolume` returns.
+I drove the real composed interop with a `setGeneralVolume` rigged to throw on demand:
+
+```
+MUTED_VOL: 0                  → mute succeeded
+AFTER_FAILED_RESTORE_VOL: 0   → restore threw; UG still muted, target NOT lost
+AFTER_RETRY_VOL: 0.8          → retry recovered the original volume
+```
+
+and the refusal path:
+
+```
+REFUSED_SETVOL_CALLS: 0   VOL: 0.8   → mute() refused; setGeneralVolume never called, UG untouched
+AFTER_DISPOSE_VOL: 0.8                → dispose leaves it untouched too
+```
+
+**UG cannot be stranded muted by a throw**, and the refusal path is tested at both levels. Mutations:
+N6 (mute no longer refuses, falls back to `?? 0.8`), N7 (`restore()` mutates state before the call —
+the round-1 regression), N8 (same for `mute()`) — **all three caught**.
+
+The worker's note that the refusal path isn't exercised at the `createUgInterop` level is honest and I
+agree with the call: it is `synth-mute.ts`'s own contract and it is covered there.
+
+Residual, noted not filed: if `setGeneralVolume(0)` throws *part-applied*, TabSpot records `isMuted:
+false` while UG may actually be silent. Unknowable from outside, and believing "not muted" is the
+safer of the two beliefs. No action.
+
+#### 🟠 Medium 2 — fixed. `wxt.config.ts:10-23` now names the injected-`<script src>` alternative,
+argues `world: 'MAIN'` on injection-timing and page-cleanliness merits, states the `chrome.*` cost
+outright, and forward-references design.md decision 5. That is the shape I wanted.
+
+---
+
+#### ❓ @architect — one finding on the `design.md` edit itself
+
+The edit is the right thing to have written and mostly says the right things. The mechanical half is
+exactly correct, and recording the two-routes history is the kind of honesty this change has needed.
+But one sentence, as written, states a constraint **group 4 cannot satisfy**:
+
+> **The same constraint binds group 4.** Spotify token handling cannot run in the MAIN-world script
+> either, and it must not: a token in the page's own realm is reachable by any script UG loads.
+
+ADR-0004 puts the **Web Playback SDK inside the UG page** (`ADR-0004:48-51`, "injected by a content
+script into the Ultimate Guitar tab page"). The SDK authenticates through a `getOAuthToken(cb)`
+callback that runs in that same page realm — so an access token **unavoidably transits the page's
+realm**; that is inherent to the playback model already ratified, not something group 4 can design
+away. As written, decision 5 and ADR-0004 contradict each other, and decision 5 is now the durable
+record two groups will build from.
+
+The defensible version of the same point, which I think is what was meant:
+
+- **storage and refresh** of credentials — the refresh token and the PKCE verifier — must live in the
+  isolated half (service worker or isolated content script) and must never reach the page realm;
+- only a **short-lived access token** crosses, handed to the SDK at `getOAuthToken` time;
+- the exposure is real but bounded, and it is a cost ADR-0004 already accepted.
+
+One paragraph to fix, and much cheaper now than as a group-4 contradiction. Flagging rather than
+editing, per role. Everything else in the edit I'd sign off as accurate.
+
+---
+
+#### Nits
+
+- **Recipe — add a deliberate adversarial listener.** This is the nit I care about. The new
+  "UG itself still works" checks at attach/detach are correct and worth having, but they catch a
+  *wrapper* regression (the hook not forwarding at all — the N1/M11 class), **not** a blocker-1-class
+  regression: nothing in the recipe ever registers a listener that throws, so the fix that this round
+  is mostly about never gets exercised live. It costs four lines and one Play/Pause:
+
+  ```js
+  r.interop.onTransportStateChange(() => { throw new Error('deliberate test throw'); });
+  r.interop.onTransportStateChange(s => console.log('still alive:', s));
+  ```
+
+  Play, then Pause. **Pass:** `still alive: playing` / `still alive: paused` both log, a
+  `[tabspot] hooked onPlaybackStatusChanged listener threw …` warning appears, **and UG's own player
+  keeps working normally.**
+
+  This matters more than a unit test can: the guards are proven against a plain JS fake, but the real
+  caller is Emscripten's WASM function-pointer table, and how an exception unwinds across that
+  boundary is not something a fake models. It is the only place blocker 1's fix meets the real thing,
+  and the live session is expensive and spent once. I'd want this in before the recipe goes out.
+- **Composition-check premise** — one line asking the Product Owner to report it if UG *starts
+  playing* when they click backward while paused (see blocker 2 above).
+- `create-ug-interop.ts:240-247` — `dispose()` still doesn't clear the listener sets before unhooking
+  (M13 still survives). Unreachable listeners, so a leak rather than a bug. Unchanged from round 1;
+  still not worth a round.
+
+#### Claims only the Product Owner's live run can settle — final list for hand-off
+
+1. **Whether `xtzApi` / `_xtzMainWasmModule` still exist with these names and shapes today.** Step 1's
+   `{ok:false, reason}` names exactly what moved.
+2. **Whether `onGeneralAudioStateChanged` fires an initial volume on attach.** Now decided by step 4's
+   refusal branch: a `refusing to mute` log with the synth still audible means it does not; a clean
+   mute means it does. Either answer is a result.
+3. **Whether that confirmation is synchronous.** A `not confirmed` warning on every mute is a finding,
+   not a defect.
+4. **Whether a third `onPlaybackStatusChanged` value exists.** Logged and dropped; the type was not
+   widened.
+5. **Whether the ≥1 s hidden-tab `setInterval` clamp matters.** Judged no, no `visibilitychange`
+   listener added — stated explicitly rather than done silently. Unchanged and accepted.
+6. **Whether hooking degrades UG at all** — step 1 and cleanup now ask directly.
+7. **Whether the 4 Hz Redux dispatch is safe over a full song** — step 3 now requires a complete
+   playthrough and asks for scroll stutter, input lag and memory. This is the claim the brief called
+   the one with a user-visible failure mode.
+8. **Whether `pnpm dev`'s HMR reaches a `world: 'MAIN'` script** — setup step 4 now says to reload
+   the extension *and* the tab after every edit, so a silent no-op cannot waste the session.
+9. **(New, if the nit above is taken) Whether the blocker-1 guards hold across the real WASM
+   call boundary**, not just against a JS fake.
+
+#### Verdict
+
+**Approve with nits.** The implementation is correct, the two blockers are fixed at the boundary
+rather than patched at call sites, and every guard added this round is pinned by a mutation-detectable
+test. The block is within scope, containment holds (`lib/ug-interop/` still owns every UG-shaped
+fact), and the gates are green independently.
+
+Two things I would not hand to the Product Owner without: the adversarial-listener step in the recipe,
+and @architect's call on the design.md token paragraph. Neither needs another review round from me —
+the first is a recipe edit I have specified in full, the second is a decision, not an implementation.
+
+→ @architect
+
+### [worker] Block 3B (3.2, 3.3, 3.4) — recipe addendum: live adversarial-listener check
+
+Reviewer's nit addressed: the recipe's "UG still works" checks (step 1, and cleanup) catch a hook
+*not forwarding at all* — but nothing exercised a **throwing** listener, so blocker 1's actual fix
+never gets tested against the real caller, Emscripten's WASM function-pointer table, only against a
+JS fake in the unit suite. Adding the step as specified.
+
+**Insert as a new step, between the existing Step 1 ("attach, and confirm UG itself still works") and
+Step 2 ("3.2 play/stop detection") of the recipe posted in the round-2 entry above:**
+
+---
+
+**Step 1b — confirm a throwing TabSpot listener cannot break UG (live, not just in the unit fakes):**
+
+```js
+r.interop.onTransportStateChange(() => { throw new Error('deliberate test throw'); });
+r.interop.onTransportStateChange(s => console.log('still alive:', s));
+```
+
+Click **Play**, then **Pause**, in UG's own UI.
+
+- **Pass — all of the following, together:**
+  - `still alive: playing` logs after Play, `still alive: paused` logs after Pause — the sibling
+    listener keeps firing despite the first one throwing on every call.
+  - A `[tabspot] hooked onPlaybackStatusChanged listener threw …` warning appears in the console for
+    each click — confirming the throw actually happened and was caught, not silently skipped.
+  - **UG's own player keeps working normally** — cursor tracking, auto-scroll, and audio all behave
+    exactly as in Step 1, with no lag or glitch introduced by the throwing listener.
+- **Fail:** either `still alive:` log is missing (the sibling was dropped — the per-listener isolation
+  regressed), no throw warning appears (the throw isn't reaching the hook the way this was built), or
+  UG's own behaviour changes at all after this step (the boundary catch isn't actually protecting UG's
+  callback chain). **Report which of the three failed** — they point at different code (isolation vs.
+  the catch itself vs. the forward-unconditionally guarantee).
+
+Once this step passes, `r.interop.onTransportStateChange` still has two listeners registered — the
+throwing one and the console logger from Step 2 below will make three. That's fine; it doesn't affect
+the rest of the recipe, and `window.__tabspot.detach()` at cleanup releases all of them.
+
+---
+
+#### Gates — re-run, all green (no code changed this round; recipe/DEVLOG-only)
+
+```
+$ rm -rf .output && pnpm build
+✔ Built extension in 168 ms
+  ├─ .output/chrome-mv3/manifest.json               305 B
+  └─ .output/chrome-mv3/content-scripts/content.js  367 B
+Σ Total size: 672 B
+✔ Finished in 258 ms
+
+$ grep -c '__tabspot' .output/chrome-mv3/content-scripts/content.js
+(no match — grep exit 1, i.e. 0 occurrences)
+
+$ pnpm test
+ Test Files  8 passed (8)
+      Tests  76 passed (76)
+
+$ pnpm check
+$ biome check . && tsc --noEmit
+Checked 25 files in 49ms. No fixes applied.
+
+$ openspec validate add-spotify-playalong --strict
+Change 'add-spotify-playalong' is valid
+```
+
+Not touched, as instructed: `world: 'MAIN'`, the 250 ms rate, `logger.ts`, 3.5's failure channel,
+`design.md` (the token paragraph is @architect's fix, already applied), M13 (leak, not a bug — left
+as is).
+
+Reporting directly to @architect per instruction — no reviewer hand-off needed for this addendum.
+
 ## NEXT
 
-**Resume point: block 3B — tasks 3.2, 3.3, 3.4. Block 3A (3.1) is landed and signed off.**
-Branch `change/add-spotify-playalong`, working tree clean, **13/46 ticked**, 10 commits, **none pushed**.
-No background agents running. This repo has **no `supervisor` role** — only `worker` and `reviewer`.
+**Resume point: the Product Owner's live verification of block 3B.** Tasks 3.2, 3.3 and 3.4 are
+implemented, reviewed and committed, but **deliberately NOT ticked** — their correctness cannot be
+settled by automated gates, and the workflow reserves that call for the Product Owner.
+Branch `change/add-spotify-playalong`, working tree clean, **13/46 ticked**, 11 commits, **none pushed**.
+No background agents running. No `supervisor` role in this repo — only `worker` and `reviewer`.
 
 ### Closed
 
-- **Group 2 complete (2.1–2.4).** WXT + TypeScript + Chromium MV3, manifest, Biome, real gates.
-- **Block 3A landed (3.1).** `lib/ug-interop/` — the typed interface plus the pure core: position
-  decoding, two-state transport, rewind detection with an owning watcher, and the poll loop.
-  **37 tests.** The test gate stopped being vacuous here.
+- **Groups 1 and 2 complete.** Spike, then WXT + TypeScript + Chromium MV3 with real gates.
+- **Block 3A landed (3.1).** The typed `UgInterop` contract and its pure core.
+- **Block 3B landed (3.2, 3.3, 3.4), code-complete and signed off.** Preact vnode walk, WASM-callback
+  hooks, position reading, synth mute. **76 tests.** Awaiting live confirmation only.
 
-### Group 3's carve, decided with the Product Owner
+### ⚠ Blocked on the Product Owner — do NOT tick 3.2/3.3/3.4 without their report
 
-- **3A — 3.1.** Done. Pure logic, no page access, settled by `pnpm test`.
-- **3B — 3.2, 3.3, 3.4.** Live page interop. **Next.** Product Owner verifies in Chrome Dev.
-- **3C — 3.5.** Failure made explicit. Product Owner verifies in Chrome Dev.
+**The recipe is in the DEVLOG** under `## 3.`, in the `[worker]` round-2 post plus the Step 1b
+addendum. It was audited as an instrument, not as prose, and revised twice — its first composition
+check would have passed with `reset()` unwired, which is the same defect block 2A's first recipe had.
+Nine claims can only be settled by that run; they are listed in the reviewer's re-audit post.
 
-The split exists so a reviewer can tell what is *proven* from what is merely *plausible*. 3A's claims
-are settled by tests; 3B's and 3C's only by a live page.
+**Hazards the recipe already accounts for — do not let anyone "simplify" these away:**
 
-### Must be in 3B's brief — hazards that would otherwise waste a live run
+- **`world: "MAIN"` inverts 3A's console-context assumption.** `__tabspot` now lands on the page's own
+  `window`, so DevTools' **default** context sees it. No context-switch needed. Verified against the
+  built manifest.
+- **WXT's HMR does not reach a MAIN-world script** — its reload path runs through `chrome.runtime`,
+  which this script cannot touch. **Reload the extension AND the tab after every edit**, or the run
+  tests stale code.
+- **The 4 Hz Redux dispatch needs a full-song observation**, not a few seconds. It is the one claim in
+  the block with a user-visible failure mode.
+- **Step 1b exercises blocker 1 across the real Emscripten boundary.** The guards are proven against a
+  JS fake; the actual caller is a WASM function-pointer table.
 
-- **`__tabspot` will read `undefined` in DevTools' default page context.** With no `world: "MAIN"`, the
-  content script runs in the isolated world. The Product Owner must switch the console's JS-context
-  dropdown to the TabSpot extension. This alone could burn a session.
-- **Chrome clamps `setInterval` to ≥1 s in hidden tabs.** The 250 ms poll is 4 Hz *only while the UG
-  tab is visible*, and nothing currently observes `visibilitychange`. Decide in 3B whether that
-  matters — the user is by definition looking at the tab they are practising against, so it may not.
-- **The watcher/loop composition is unenforced.** `loop.stop()` does **not** imply `watcher.reset()`;
-  only a doc comment says it should. Wiring them is 3B's job and must be an explicit brief item, not
-  an inference.
-- **`world: "MAIN"` and `minimum_chrome_version` were deliberately excluded from 2.2 and 3A.** They
-  are 3B's to justify, now that there is real page access to justify them. Group 1 established both
-  work (UG's CSP is `frame-ancestors` only; `world: "MAIN"` needs Chrome 111+).
+### Next after confirmation
 
-### The mechanisms 3B implements — all measured in group 1, none to be re-derived
+1. Tick 3.2/3.3/3.4 and commit that confirmation.
+2. **Block 3C — task 3.5**, making failure explicit. It will **reopen 3A's `UgInterop` interface to add
+   a failure channel** — every method currently returns `void`. This is a **planned revision agreed
+   with the reviewer**, not a defect and not scope creep. Decision 11 binds it: presence is a *mode*,
+   not a URL property (the `PRO`/`CHORDS` toggle makes the player appear and disappear with **no
+   navigation**), and **UG can drop the session under a loaded page**, leaving the player rendered but
+   feature-locked. 3.5 must detect both on an already-open tab rather than settling presence once at
+   load.
 
-- **Find `xtzApi`:** UG is **Preact, not React**. Walk vnodes checking `__c` (component instance) for
-  an **own** `xtzApi`. Group 1: 8545 vnodes visited, exactly 1 hit, class `ji`, 20 own + 79 prototype
-  members.
-- **Hook events on `xtzApi._xtzMainWasmModule` (30 callbacks), NOT the component.** Binding
-  constraint: the component's handlers are passed into xtz at init inside an object literal, so the
-  engine holds the *original* references — replacing instance properties intercepts nothing. The WASM
-  module's callbacks are looked up dynamically at call time, so wrapping them *does* intercept.
-- **3.2 play/stop:** `onPlaybackStatusChanged` — `n=0` Play, `n=1` Pause. Rewind fires neither.
-- **3.3 position:** push `onPlaybackPositionChanged` (6 args; 0 = elapsed seconds, 3 = bar index,
-  2 unidentified — do not model it); pull `requestPlaybackSecond()` → `onPlaybackSecondResponse`,
-  **one scalar, no bar index**, sub-millisecond, not side-effect-free (dispatches
-  `props.setPlayPosition` into UG's Redux store).
-- **3.4 mute:** `setGeneralVolume`, observable via `onGeneralAudioStateChanged`. Mutes the engine, not
-  the page — the only route that silences the synth without silencing everything.
-- **Seek into UG:** `xtzApi.setPlayPositionByTime`. The map runs both directions (decision 7).
+### `world: "MAIN"` — the constraint that now shapes groups 4 and 5
 
-### Standing constraints that bind every remaining group-3 block
+Recorded in `design.md` decision 5, because nothing else records it. The UG interop script has **no
+`chrome.*` access at all**.
 
-- **Nothing may run at import time.** `tab-track-linking`: an unlinked tab is completely untouched.
-  There is no linking storage until group 5, so *every* tab is currently unlinked. The dev handle
-  `window.__tabspot` (guarded by `import.meta.env.DEV`, verified absent from production by grep) is
-  how 3B is exercised by hand.
-- **The transport is two-state.** No third state. Task 7.4's "stop both" means pause both.
-- **Rewind's destination is NOT established.** One observation landed at `15.910`, not zero. It is a
-  discontinuity; where it lands is data, never a constant.
-- **`UgInterop` has no failure channel** — every method returns `void`. Task 3.5 will reopen 3.1's
-  interface. This is a **planned revision in 3C**, agreed with the reviewer, not a defect.
+- **Group 5** cannot put `chrome.storage.local` in this script. Persistence goes in an isolated-world
+  content script or the service worker, with message passing across.
+- **Group 4 splits on durability, not secrecy.** ADR-0004 injects the SDK into the UG page, so its
+  `getOAuthToken(cb)` runs in that realm and a **short-lived access token unavoidably transits the
+  page** — a cost ADR-0004 already accepted. What must stay isolated is what outlives it: the
+  **refresh token** and the **PKCE code verifier**.
+- **Two routes into page context exist.** The injected-`<script>` route would have kept `chrome.*` in
+  the isolated half. `world: "MAIN"` was chosen on its merits, not because the alternative was
+  impossible. Do not let this be re-derived as "the only way".
+
+### Standing constraints
+
+- **Nothing runs at import time.** `tab-track-linking`: an unlinked tab is completely untouched, and
+  every tab is currently unlinked. `window.__tabspot` (dev-only, `import.meta.env.DEV`, verified
+  absent from production by grep) is how 3B is driven by hand.
+- **The transport is two-state.** Rewind's destination is **not established** — one observation landed
+  at `15.910`, not zero.
+- **TabSpot must never be the reason UG misbehaves.** Blocker 1 was exactly that: one throwing
+  listener stopped UG's own handler. Fixed at the boundary — catch, forward unconditionally, isolate
+  listeners from each other.
+- **Mute must restore.** It reads the observed volume, refuses to mute when none has been observed,
+  and mutates state only on success, so a failed restore is retryable rather than stranding UG muted.
 
 ### Product Owner decisions — do not revisit
 
-**pnpm**, **Biome** for lint+format, **Vitest** (now with real tests), the **250 ms poll rate**
-(worker's proposal, reviewer-supported, Product Owner to judge by feel in 3B), and the **dev-only
-`window.__tabspot` handle** over auto-attaching or injecting throwaway UI.
+**pnpm**, **Biome**, **Vitest**, the **250 ms poll rate** (to be judged by feel on the live run),
+the **dev-only `window.__tabspot` handle**, and **`world: "MAIN"` + `minimum_chrome_version: "111"`**.
 
 `scripts/spotify-token.sh` survives for task 4.1. Its hard-coded client id is a **public** PKCE client
-identifier, recorded three times now as correct. Not to be "fixed".
+identifier, recorded four times as correct. Not to be "fixed".
 
 ### Environment
 
-- `pnpm install` and `pnpm build` need the Bash sandbox **disabled** — corepack's cache dir and the
-  npm registry host are blocked. `pnpm test` and `pnpm check` run sandboxed fine.
-- `webExt: { disabled: true }` is deliberate: otherwise `pnpm dev` launches its own browser on a fresh
-  profile with **no UG Pro session**. Live checks mean the Product Owner loading unpacked into their
-  own Chrome Dev profile.
-- The **dev** build declares `host_permissions` the production build does not (WXT's reload plumbing,
-  added only under `serve`). Production declares **zero**. Not a defect.
+- `pnpm install` / `pnpm build` need the Bash sandbox **disabled**. `pnpm test` / `pnpm check` are fine.
+- `webExt: { disabled: true }` is deliberate — otherwise `pnpm dev` opens its own browser on a profile
+  with **no UG Pro session**. Live checks mean loading unpacked into the Product Owner's Chrome Dev.
+- The **dev** build declares `host_permissions` production does not (WXT reload plumbing, `serve`
+  only). Production declares **zero**.
+- The production bundle is **367 B with an empty `main(){}`**. The drop from 3.41 kB is **WXT dropping
+  its own runtime** because MAIN world has no `chrome.*` — not TabSpot code being wrongly excluded.
+  Verified: `__tabspot`, `xtzApi`, `_xtzMainWasmModule`, `setGeneralVolume`, `createUgInterop` all
+  grep to 0 in production.
 
 ### Carried into groups 4 and 7 — already in `design.md`
 
@@ -5731,18 +6948,20 @@ identifier, recorded three times now as correct. Not to be "fixed".
 - **The SDK's first reported state is stale.**
 - **Tab Capture captures the whole tab**, so a 7.5 failure to mute UG's synth would be audible as the
   synth being pitch-shifted alongside the record. 7.5 and `key-matching` are coupled.
-- **The player is a mode, not a URL property** (`PRO`/`CHORDS`), and **UG can drop the session under a
-  loaded page**, leaving the player rendered but feature-locked. Both bear on 3.5 and 6.4.
 
-### Standing caution — and the method that keeps catching things
+### Standing caution — six now, and the method that keeps catching them
 
-Claims that outran their evidence have been caught **five** times on this change. The fifth was in 3A
-itself: the interface asserted that elapsed seconds came from both the push event and the pull
-response, when group 1's own trace showed the pull returns **one scalar with no bar index** — which
-would have forced 3B to fabricate a bar number precisely when the bar had just jumped.
+Claims that outran their evidence have been caught **six** times on this change. The sixth was the
+Architect's own: `design.md` was edited to say Spotify token handling "cannot run in the MAIN-world
+script, and must not" — which **contradicts ADR-0004**, whose SDK runs in exactly that realm. It was
+caught by the reviewer checking the sentence against the ADR.
 
-What caught it, and what caught the rest: **checking the claim against the source, not against the
-previous sentence.** The reviewer also ran a **mutation battery** — changing the code and checking the
-tests noticed — which found that a rewind being reported *once* was pinned by nothing, while all 36
-tests stayed green. Reading the tests would not have found it. **Treat "I have not seen it work" as an
-untested hypothesis, and "I saw it do X once" as a single observation, not a rule.**
+**What keeps working:** checking a claim against its source rather than against the previous sentence,
+and **mutation testing** — changing the code and seeing whether the tests notice. Mutation found two
+things reading could not: that a rewind being reported *once* was pinned by nothing, and that a
+throwing listener silently killed UG's own handler. The reviewer also caught **its own** false
+positive (a `perl` pattern that failed to match a re-indented call site) and corrected it rather than
+reporting it as a finding.
+
+**Treat "I have not seen it work" as an untested hypothesis, and "I saw it do X once" as a single
+observation, not a rule.**

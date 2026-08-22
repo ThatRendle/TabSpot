@@ -162,6 +162,38 @@ tabs are different arrangements in different keys, so they genuinely need indepe
 correction and key offsets. It follows that linking a track on one URL has no effect on the other —
 a consequence of the keying choice, not a separately stated requirement.
 
+**Consequence of `world: "MAIN"`, established in block 3B — `chrome.storage` is not reachable from the
+UG interop script.** Group 3 found that locating UG's `xtzApi` requires a live object reference from
+the page's own realm, which cannot cross the isolated/main-world boundary, so the content script that
+talks to UG is declared `world: "MAIN"` (with `minimum_chrome_version: "111"`). A MAIN-world script
+shares the page's realm and therefore has **no `chrome.*` extension API access at all**.
+
+This does not change the storage decision — `chrome.storage.local` remains correct — but it changes
+**where** storage code can run. Persistence cannot live in the same script as the UG interop. Group 5
+must place it in an isolated-world content script or the background service worker, with the two
+halves communicating by message passing.
+
+**Group 4 is bound differently, and the distinction matters.** It is tempting to conclude that no
+Spotify credential may touch the MAIN world, but that would contradict ADR-0004: the Web Playback SDK
+is injected into the UG page, and its `getOAuthToken(cb)` callback runs in that realm. **A short-lived
+access token unavoidably transits the page.** That exposure is a cost ADR-0004 already accepted when it
+put playback inside the UG page, not a new problem group 3 introduced.
+
+What must be kept out of the page's realm is everything with a longer life than one token: the
+**refresh token** and the **PKCE code verifier** stay in the isolated half (service worker or
+isolated-world script), which mints access tokens and hands them across by message passing. The
+distinction is durability, not secrecy in the abstract — a leaked access token expires in an hour, a
+leaked refresh token does not.
+
+Group 4 should therefore split along the same seam as group 5: the MAIN-world script holds the SDK and
+receives access tokens; the isolated half owns the OAuth exchange, the refresh token and storage.
+
+**Not "the only way", and worth recording honestly.** Group 1 established *two* routes into the page
+context — a `world: "MAIN"` content script and an injected `<script src>`. The injected-script route
+would have kept `chrome.*` available in the isolated half. `world: "MAIN"` was chosen on its merits
+(simpler, declarative, no injection timing to get right, and group 1 measured UG's CSP as
+`frame-ancestors` only, with no `script-src` to fight), not because the alternative was impossible.
+
 ### 6. Spotify seek mechanism — `player.seek()`, measured
 
 **Superseded, not merely answered, by ADR-0004.** The question this decision originally posed — Web

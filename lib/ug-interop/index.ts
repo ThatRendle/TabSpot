@@ -1,5 +1,15 @@
+export type { CreateUgInteropResult } from './create-ug-interop.ts';
+export { createUgInterop } from './create-ug-interop.ts';
 export type { DecodePositionResult } from './decode-position.ts';
 export { decodePlaybackPositionEvent } from './decode-position.ts';
+export type { FindXtzApiResult } from './find-xtz-api.ts';
+export {
+  findXtzApi,
+  findXtzApiFromHost,
+  UG_HOST_SELECTOR,
+} from './find-xtz-api.ts';
+export type { Logger } from './logger.ts';
+export { consoleLogger } from './logger.ts';
 export type { PositionDiscontinuity, RewindWatcher } from './poll.ts';
 export {
   createRewindWatcher,
@@ -22,3 +32,9 @@ export type {
   UgInterop,
   Unsubscribe,
 } from './types.ts';
+export type {
+  GetWasmModuleResult,
+  WasmModule,
+  XtzCallbackName,
+} from './xtz-hooks.ts';
+export { getWasmModule, hookWasmCallback } from './xtz-hooks.ts';
