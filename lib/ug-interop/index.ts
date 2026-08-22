@@ -4,9 +4,9 @@ export type { DecodePositionResult } from './decode-position.ts';
 export { decodePlaybackPositionEvent } from './decode-position.ts';
 export type { FindXtzApiResult } from './find-xtz-api.ts';
 export {
+  findPreactRoots,
   findXtzApi,
   findXtzApiFromHost,
-  UG_HOST_SELECTOR,
 } from './find-xtz-api.ts';
 export type { Logger } from './logger.ts';
 export { consoleLogger } from './logger.ts';

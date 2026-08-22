@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { findXtzApiFromHost } from './find-xtz-api.ts';
+import {
+  findPreactRoots,
+  findXtzApi,
+  findXtzApiFromHost,
+} from './find-xtz-api.ts';
 
 /** A synthetic Preact vnode: `__k` holds children, `__c` holds a component instance. */
 interface FakeVNode {
@@ -88,6 +92,116 @@ describe('findXtzApiFromHost', () => {
       // Exactly one vnode is visited before the cycle guard stops re-entry — proof it terminated,
       // not just that it happened to return.
       expect(result.visitedCount).toBe(1);
+    }
+  });
+});
+
+describe('findPreactRoots', () => {
+  it('returns nothing when no element carries an own __k', () => {
+    const roots = findPreactRoots([
+      { tagName: 'DIV' },
+      { tagName: 'SPAN' },
+      null,
+      'not an element',
+    ]);
+
+    expect(roots).toEqual([]);
+  });
+
+  it('finds the single element carrying an own __k among many that do not', () => {
+    const preactRoot = { __k: [] };
+
+    const roots = findPreactRoots([
+      { tagName: 'DIV' },
+      preactRoot,
+      { tagName: 'SPAN' },
+    ]);
+
+    expect(roots).toEqual([preactRoot]);
+  });
+
+  it('returns every element carrying an own __k when there is more than one', () => {
+    const first = { __k: [] };
+    const second = { __k: [] };
+
+    const roots = findPreactRoots([{ tagName: 'DIV' }, first, second]);
+
+    expect(roots).toEqual([first, second]);
+  });
+
+  it('ignores __k found on the prototype rather than as an own property', () => {
+    const proto = { __k: [] };
+    const element = Object.create(proto);
+
+    const roots = findPreactRoots([element]);
+
+    expect(roots).toEqual([]);
+  });
+});
+
+describe('findXtzApi', () => {
+  /** A fake `Document` whose `querySelectorAll('*')` returns the given elements, nothing else used. */
+  function fakeDocument(elements: unknown[]): Document {
+    return { querySelectorAll: () => elements } as unknown as Document;
+  }
+
+  it('fails, diagnostically, when the scan finds no Preact root at all', () => {
+    const result = findXtzApi(
+      fakeDocument([{ tagName: 'DIV' }, { tagName: 'SPAN' }]),
+    );
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain('scanned 2 elements');
+      expect(result.reason).toContain('none carried an own __k');
+    }
+  });
+
+  it("finds xtzApi via the scan regardless of the element's tag or class — no selector is consulted", () => {
+    // The regression this pins: group 1 recorded a class name (`ug-p`) that turned out to be wrong
+    // (`ug-page`) on a later live run, taking a selector-based implementation to zero. The scan does
+    // not care what the element is tagged or classed as — only that it carries an own __k.
+    const targetXtzApi = { requestPlaybackSecond: () => {} };
+    const host = {
+      tagName: 'DIV',
+      className: 'nothing-like-the-old-selector',
+      __k: [{ __c: { xtzApi: targetXtzApi } }],
+    };
+
+    const result = findXtzApi(
+      fakeDocument([{ tagName: 'SPAN', className: 'unrelated' }, host]),
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.xtzApi).toBe(targetXtzApi);
+    }
+  });
+
+  it('walks every __k-carrying element in turn when there is more than one, until one yields xtzApi', () => {
+    const targetXtzApi = { requestPlaybackSecond: () => {} };
+    const emptyRoot = { __k: [] }; // carries __k, but no component holds an xtzApi under it
+    const realRoot = { __k: [{ __c: { xtzApi: targetXtzApi } }] };
+
+    const result = findXtzApi(fakeDocument([emptyRoot, realRoot]));
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.xtzApi).toBe(targetXtzApi);
+    }
+  });
+
+  it('fails with a diagnostic naming every candidate tried when several __k-carrying elements yield no xtzApi', () => {
+    const first = { tagName: 'DIV', __k: [] };
+    const second = { tagName: 'SECTION', __k: [] };
+
+    const result = findXtzApi(fakeDocument([first, second]));
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain('found 2 element(s) carrying __k');
+      expect(result.reason).toContain('div');
+      expect(result.reason).toContain('section');
     }
   });
 });

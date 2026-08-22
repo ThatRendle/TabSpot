@@ -6848,9 +6848,384 @@ as is).
 
 Reporting directly to @architect per instruction — no reviewer hand-off needed for this addendum.
 
+### [worker] Block 3B (3.2, 3.3, 3.4) — live finding fixed: scan for the Preact root, not a selector
+
+**Root cause of the live failure:** `find-xtz-api.ts` hard-coded
+`div.js-page.js-global-wrapper.ug-p` as the primary lookup. The Product Owner's live run got
+`could not locate xtzApi: no element matched div.js-page.js-global-wrapper.ug-p` — the real class is
+`ug-page`. Group 1 never actually measured "the class is `ug-p`"; it measured "scanning every element
+for an own `__k` finds exactly one hit" and recorded a selector as shorthand for that day's result. 3B
+kept the shorthand and discarded the method, so a one-character transcription slip took the whole
+module to zero before any hooking could happen.
+
+**Fix — the scan is now the only mechanism, no selector at all.** Per the brief: "I would rather you
+dropped the fast path entirely unless the scan measurably costs something" — `attach()` is called
+once per session, and `document.querySelectorAll('*')` over ~1400 elements is not a cost worth a fast
+path's risk of going stale again silently. `find-xtz-api.ts` now:
+
+1. Scans every element (`document.querySelectorAll('*')`) for one carrying an own `__k`
+   (`findPreactRoots`, a small pure function — no `Document` needed, so it's directly unit-testable).
+2. **Handles more than one hit** by walking each candidate, in document order, until one yields an
+   `xtzApi`; only two observations exist that it's ever been exactly one (group 1, and this live run),
+   which is not a guarantee.
+3. Keeps the diagnostic quality that made this a five-minute fix instead of a lost session: zero
+   `__k`-carrying elements reports `scanned N elements; none carried an own __k …`; several candidates
+   with no hit reports `found K element(s) carrying __k out of N scanned, but none yielded an xtzApi`
+   plus each candidate's own per-element reason (tag + class), not just "not found".
+
+`UG_HOST_SELECTOR` is gone entirely — no fast path, no fallback logic to keep in sync, nothing that
+can silently drift from what the scan actually finds.
+
+**Tests** (new: `find-xtz-api.test.ts`) — `findPreactRoots`: zero hits, one hit among unrelated
+elements, more than one hit, prototype-`__k` ignored. `findXtzApi` (against a fake `Document`): fails
+diagnostically with no candidates; finds `xtzApi` via the scan regardless of tag/class (this is the
+regression test that pins the actual lesson — it constructs a host with a class name nothing like the
+old selector, and asserts the scan finds it anyway); walks multiple candidates until one yields
+`xtzApi`; fails with every candidate named when none do. Updated `create-ug-interop.test.ts`'s fake
+page to mock `document.querySelectorAll('*')` (mixed with unrelated elements) instead of
+`document.querySelector(selector)` — the existing wiring/composition tests needed no other change.
+**84 tests now (was 76).**
+
+#### On the coordinator's question: does this generalise to `_xtzMainWasmModule`'s callback names, the
+six-argument position event, or the `0`/`1` transport values?
+
+My conclusion, not a change — this is reasoning only, per the instruction not to touch these:
+
+- **The callback names are the closest analogue, and the risk shape is real but the fix isn't the
+  same shape.** `hookWasmCallback` currently succeeds unconditionally even if `module[name]` was never
+  a real UG callback — it just captures `undefined` as `originalFn` and installs a wrapper that will
+  never be invoked. That is *exactly* the "installs without error, never fires" failure mode the brief
+  warned about for hooking the wrong object, and a UG rename of e.g. `onPlaybackStatusChanged` would
+  reproduce it. But there's no DOM-scan-shaped fix here: `__k`/`__c` are Preact's own structural
+  invariant, stable across every Preact app; UG's callback names are application-level choices with no
+  structural signature to scan for — nothing says "the play/stop callback" except its name and its
+  observed behaviour. What *is* cheap and in the same spirit: check `hasOwn(wasmModule, name)` before
+  hooking and report which name was missing, rather than silently installing a no-op. I'd fold this
+  into 3.5, which is already reopening `UgInterop` to add a failure channel — "hook target missing" is
+  a natural failure case for that channel, not a new mechanism. Flagging as a named 3.5 candidate, not
+  doing it now.
+- **The six-argument position decode is already partially self-checking, and true drift isn't
+  practically discoverable.** `decodePlaybackPositionEvent` validates argument count and that args 0
+  and 3 are finite numbers, so a *shape* change (fewer args, non-numeric values) is already caught and
+  reported, not silently misread. A *semantic* reordering that still passes those checks — e.g. arg 0
+  becomes the bar index and arg 3 becomes something else, both still finite numbers — would decode
+  wrong with no error, and there's no structural scan that could catch that; group 1 only found the
+  real mapping by correlating decoded values against the wall clock and against `onPlayingNotesInfo`
+  over 119 live events, which is a differential live measurement, not something `attach()` can check
+  once. No cheap generalisable fix here — flagging as a residual, accepted risk, not a task.
+- **The `0`/`1` transport values already do the discover-don't-assume thing, in the only form
+  available.** `decodeTransportSignal` treats anything other than `0`/`1` as a decode failure and logs
+  it rather than guessing a state — if UG ever adds a third value, the live run surfaces it as an
+  explicit warning by design, not a silent misread. No change needed.
+
+So: one real gap worth a named follow-up (callback-name existence checking, folded into 3.5), one
+residual risk with no cheap fix (position semantics), one already handled correctly (transport values).
+
+#### Gates — all green
+
+```
+$ rm -rf .output && pnpm build
+✔ Built extension in 98 ms
+  ├─ .output/chrome-mv3/manifest.json               305 B
+  └─ .output/chrome-mv3/content-scripts/content.js  367 B
+Σ Total size: 672 B
+✔ Finished in 153 ms
+
+$ grep -c '__tabspot' .output/chrome-mv3/content-scripts/content.js
+(no match — grep exit 1, i.e. 0 occurrences)
+
+$ pnpm test
+ Test Files  8 passed (8)
+      Tests  84 passed (84)
+
+$ pnpm check
+$ biome check . && tsc --noEmit
+Checked 25 files in 7ms. No fixes applied.
+
+$ openspec validate add-spotify-playalong --strict
+Change 'add-spotify-playalong' is valid
+```
+
+Not touched: `world: 'MAIN'`, the 250 ms rate, `logger.ts`, 3.5's failure channel (the callback-name
+check above is a *proposal* for it, not an implementation), `design.md`.
+
+This changes the module's entry point (`findXtzApi`'s whole mechanism), so per the coordinator this
+needs a review round.
+
+→ @reviewer
+### [reviewer] Block 3B (3.2, 3.3, 3.4) — re-audit of the scan rewrite — **Approve with nits**
+
+**Verdict: Approve with nits.** No blockers. The rewrite genuinely implements the method rather than
+relocating the assumption, the failure diagnostics are better than the ones they replace, and nothing
+previously verified regressed. Sign-off stands — the live recipe can be re-run from step 0.
+
+Gates, all green on the working tree:
+
+```
+pnpm test    8 files, 84 passed (84)
+pnpm check   biome + tsc --noEmit, clean
+pnpm build   ✔ Built extension in 122 ms, 672 B total, no warnings
+openspec validate add-spotify-playalong --strict   valid
+```
+
+#### 1. Method, or relocated assumption?
+
+Method. `find-xtz-api.ts:167` scans `document.querySelectorAll('*')` and `findPreactRoots`
+(`:145-153`) keeps every element with `Object.hasOwn(element, '__k')`. Own-property, not `in`, at
+all three decision points — `findPreactRoots:148`, `walk:82` (`hasOwn(component, 'xtzApi')`),
+`findXtzApiFromHost:115`. That matters more than it looks: `in` walks the prototype chain, and on a
+real page every `Element` shares `Element.prototype`, so a single library that ever stamped `__k` onto
+a shared prototype would turn the scan into "every element is a candidate". Both `hasOwn` sites that
+are reachable from `findXtzApi` are pinned by tests (mutation M3, M4 below).
+
+What is still assumed, and correctly so: that UG renders with Preact and that Preact's mangled
+`__k`/`__c` survive its next build. Those are framework conventions, not UG's own naming — a
+materially different risk class from a CSS class name, and the right thing to depend on. Would it
+survive the next cosmetic change of this kind? Yes for tag/class/id/DOM-position changes (mutation
+S1/S2 below prove it), no for a Preact→React migration or a mangler change — and in that case it
+fails loudly with a reason naming what it scanned, which is the correct outcome.
+
+One thing worth stating plainly, because the old bug was born of an unstated assumption:
+`querySelectorAll('*')` does not cross shadow roots or iframes. Group 1's hit was a light-DOM `div`,
+so this is fine today; it is the assumption that would bite next.
+
+#### 2. Mutation battery — 23 mutants, run against a sandbox copy of the repo (working tree untouched)
+
+Scan mechanism — every mutation the brief asked about is caught:
+
+| Mutant | Result |
+|---|---|
+| M1 `findXtzApi` returns `roots[0]` without checking it yields an `xtzApi` | **CAUGHT** (15 tests) |
+| M2 multi-candidate walk `break`s after the first failure | **CAUGHT** (2 tests) |
+| M3 `findPreactRoots` own-`__k` → `in` | **CAUGHT** |
+| M4 `walk` own-`xtzApi` → `in` | **CAUGHT** |
+| M9 cycle guard removed | **CAUGHT** |
+| M10 `walk` stops recursing into children | **CAUGHT** |
+| M6 `describeElement` returns a constant | **CAUGHT** |
+| M7 zero-root `reason` degraded to `'not found'` | **CAUGHT** |
+| M8 multi-candidate `reason` degraded to `'not found'` | **CAUGHT** |
+
+The diagnostic-quality mutants (M6/M7/M8) being caught is the result I most wanted: the `reason`
+strings are asserted content, not decoration. Degrading either failure message to `"not found"` turns
+the suite red.
+
+**The regression test claim — verified, and it is stronger than claimed.** I reimplemented
+`findXtzApi` as a pure selector lookup and ran the suite twice: once with the *wrong* class
+(`…ug-p`, S1) and once with the *correct* one (`…ug-page`, S2). **Both fail, 16 tests each** —
+including, by name,
+`findXtzApi > finds xtzApi via the scan regardless of the element's tag or class — no selector is consulted`.
+So the suite does not merely reject the wrong string, it rejects the *selector method*: the fakes now
+expose only `querySelectorAll`, so any implementation that reaches for `querySelector` cannot pass.
+That is the correct shape of pin. A test that only rejected `ug-p` would have been the same mistake
+one level up.
+
+Previously-verified behaviour, re-probed because `create-ug-interop.test.ts`'s fakes changed:
+
+| Mutant | Result |
+|---|---|
+| B1-1 `onCall` throwing is not isolated from UG's callback (round-1 blocker B1) | **CAUGHT** (3 tests) |
+| B1-2 unhook restores unconditionally, clobbering a later hook | **CAUGHT** |
+| B1-4 wrapper stops forwarding to UG's original callback | **CAUGHT** (3 tests) |
+| B1c `dispose()` does not restore the mute | **CAUGHT** |
+| B1d pause does not stop the poll loop | **CAUGHT** |
+| B1e pause does not reset the rewind watcher | **CAUGHT** |
+
+**B1 holds.** The fake-shape change cost nothing: the watcher/loop composition, the mute/restore
+safety, and the listener-isolation guards are all still pinned.
+
+Five survivors, all nits, none introduced by this rewrite:
+
+- **N1 (new-ish).** `find-xtz-api.ts:115` — `hasOwn(host, '__k')` → `in` survives. Unreachable via
+  `findXtzApi` (the scan already filtered on own-`__k`), but `findXtzApiFromHost` is an exported entry
+  point and the console handle exposes it. `findPreactRoots` has a prototype-`__k` test
+  (`find-xtz-api.test.ts:132`); `findXtzApiFromHost` has one for prototype `xtzApi` (`:73`) but not for
+  prototype `__k`. One three-line test closes it.
+- **N2.** `find-xtz-api.ts:84` — dropping the `isObject(xtzApi)` narrowing survives. The existing test
+  uses `xtzApi: undefined`, which is falsy and so passes either way; an `xtzApi: 42` case would let a
+  non-object escape the interop boundary typed as `object`. Small, but this is *the* boundary.
+- **N3.** `create-ug-interop.ts:239-249` — `dispose()` not unhooking (B1a) and `dispose()` not clearing
+  the listener sets (B1b) each survive *individually*, because the test at
+  `create-ug-interop.test.ts:235` asserts the observable effect (no further transport update) which
+  either mechanism alone delivers. The test's name promises both; it pins their OR. Pre-existing, not a
+  product of this diff. Splitting it in two would make the name true.
+- **N4.** `xtz-hooks.ts:69-79` — moving `onCall` to *after* forwarding survives. The ordering is a
+  documented deliberate decision (`xtz-hooks.ts:52-55`) with a live-measurement rationale, and nothing
+  pins it.
+- **N5.** `xtz-hooks.ts:31` — `hasOwn(xtzApi, '_xtzMainWasmModule')` → `in` survives. Same shape as N1.
+
+#### 3. The `reason` strings
+
+They keep the quality, and in the multi-candidate case exceed it. Concretely, the three failure
+messages now say what was scanned and what was found:
+
+- no roots (`:173`): `scanned 1429 elements; none carried an own __k (Preact children) — UG may not
+  have rendered yet, or has changed its renderer` — count plus the two live hypotheses.
+- roots but no `xtzApi` (`:191`): `found N element(s) carrying __k out of M scanned, but none yielded
+  an xtzApi: div.js-page.js-global-wrapper.ug-page (walked 8545 vnodes under …; no component held an
+  own xtzApi property); …` — every candidate named, with the per-candidate reason and vnode count
+  nested inside.
+- per-host (`:133`): `walked N vnodes under <element>; no component held an own xtzApi property`.
+
+Pasteable, self-diagnosing, and no longer able to silently rot: M6/M7/M8 all turn the suite red.
+`describeElement` (`:49-62`) is defensive in the right way — `typeof element.className === 'string'`
+correctly declines SVG's `SVGAnimatedString`, so a stray `<svg>` in the scan cannot throw inside the
+error path.
+
+#### 4. Zero and multi-candidate behaviour
+
+Both choices are right.
+
+**Zero:** a distinct, diagnostic failure rather than a generic one, and it names the correct pair of
+causes ("not rendered yet" vs "changed its renderer") — the first is the likely one in practice, since
+`attach()` is manual and could race a slow UG mount. Worth noting for group 5: when `attach()` becomes
+automatic on link, this failure will need a retry or a readiness wait, not just a message. Not 3B's
+problem.
+
+**Multi:** walking every candidate in document order until one yields is the correct default. It costs
+nothing when there is one hit (today's case, twice observed), it degrades gracefully if UG mounts a
+second island, and the tie-break — document order — is the least surprising one available. The
+alternative (fail loudly on >1) would be *worse* here: a second unrelated Preact root is a plausible
+future for a page like UG's, and refusing to work because the page grew a widget would be a
+self-inflicted outage. The failure path retains the information anyway: if several candidates exist and
+none yield, all of them are named. Agreed with the choice as implemented.
+
+#### 5. Regressions — none
+
+Re-probed above: B1 listener guards, the wasm-callback hooking and out-of-order unhook, mute/restore
+including the `dispose()` restore, and the watcher/loop composition on play/pause. All still caught by
+mutation. The dormant path is also unchanged: `createUgInterop` is still reachable only through the
+DEV-only `window.__tabspot.attach()` handle (`entrypoints/content.ts`), the build still strips it (672 B
+production bundle), and the scan runs once per `attach()` — never at content-script load. The one
+performance question the rewrite raises (a full `querySelectorAll('*')` over ~1429 elements plus a
+`hasOwn` per element) is on the manual, once-per-attach path and is not measurable against the 8545-vnode
+walk that follows it. Dropping the selector fast path was the right call.
+
+#### 6. On the worker's generalisation — mostly right; one framing I'd push back on
+
+**The callback-name risk: agreed, and the proposal is correct but under-ambitious.** The analysis is
+right that `hookWasmCallback` (`xtz-hooks.ts:63-81`) installs happily when `module[name]` is absent —
+`originalFn` is simply `undefined` and the wrapper is written to a fresh property — so a UG rename
+produces exactly the "installs without error, never fires" silence, and folding a
+`hasOwn(wasmModule, name)` check into 3.5's failure channel is the right home for it.
+
+Where I disagree: **"no scan-shaped fix" is too pessimistic.** You cannot *discover* which callback is
+`onPlaybackSecondResponse` — true, that is UG's own vocabulary. But you can absolutely apply the half
+of the scan that did the work here, which was never the finding, it was the *reporting*. The failure
+message should enumerate the module's own `on*`-shaped keys and print them:
+
+> `_xtzMainWasmModule has no own onPlaybackSecondResponse; it does have: onPlaybackStatusChanged,
+> onPlaybackPositionChanged, onGeneralAudioStateChanged, onPlaybackSecondReceived`
+
+That is the same move that turned `ug-p` into a five-minute diagnosis — the reason named what was
+missing *and* what was there. A bare existence check gives you "missing"; this gives you the answer.
+It is a few lines on the failure path only, and it costs nothing when everything works. I would make
+that, not the bare `hasOwn`, the named follow-up.
+
+Second point on it: decide deliberately whether a missing name fails `attach()` or degrades. Per
+"failure is visible", I think it must fail `attach()` with the diagnostic above — three of the four
+callbacks are load-bearing for alignment, and a partially-hooked interop that reports success is the
+worst outcome available.
+
+**The six-argument decode: agreed, with one cheap strengthening available now.**
+`decode-position.ts` does check arity (`args.length <= 3`) and finiteness on args 0 and 3, with
+diagnostic reasons — "partially self-checking" is an honest description, and "true semantic drift needs
+a live differential re-measurement" is correct: no unit test can tell you arg 3 stopped meaning
+measure index. Flagging it as residual accepted risk is the right call. But one thing *is* checkable
+without a live run: the arity was measured as **6**, and the code only asserts `> 3`. If UG reshapes
+the callback to four args with different meanings, the current guard passes and the decode is silently
+wrong. Warning (not failing) when `args.length !== 6` is discover-don't-assume applied to arity, and it
+is the cheapest early-warning available for precisely the drift being accepted. Candidate for 3C.
+
+**The `0`/`1` transport values: agreed, this one is already correct.** `decodeTransportSignal` rejects
+anything outside the measured pair and `create-ug-interop.ts:158` logs it with the raw args; the
+behaviour is pinned by test. That is discover-don't-assume done properly. One consequence worth naming
+for a later group rather than 3C: on rejection the transport state simply never updates, so a future
+third value makes TabSpot go inert while logging to a console nobody is watching. Visible-failure
+surfacing is a UI concern (groups 5-7), not a fix here — but it should be on the list, because "logged
+to console" is not the same as "visible".
+
+**Priority, if it helps 3C scoping.** The callback-name check with the enumerated `on*` diagnostic is
+worth doing and is genuinely 3.5-shaped. The arity warning is a two-line addition worth folding in
+alongside it. N1/N2/N3 are small test additions that could ride along or wait. N4/N5 can wait
+indefinitely.
+
+→ @architect — signing off. Nothing above blocks the live run; the Product Owner can re-run the recipe
+from step 0.
+
+### [architect] Live finding — 3B failed at step 1; the entry point preserved group 1's output, not its method
+
+**The Product Owner's live run stopped before any hooking**, at `attach()`:
+
+```
+reason: "could not locate xtzApi: no element matched div.js-page.js-global-wrapper.ug-p"
+```
+
+Rather than guess, they ran a diagnostic on the live page:
+
+```
+elements: 1429 | carrying __k: 1
+  __k on: div.js-page.js-global-wrapper.ug-page
+  selector .js-page                           -> 1
+  selector .js-global-wrapper                 -> 1
+  selector .ug-p                              -> 0
+  selector div.js-page.js-global-wrapper.ug-p -> 0
+```
+
+**The class is `ug-page`, not `ug-p`.** Group 1's DEVLOG recorded a truncated class name and block 3B
+hard-coded it faithfully. Everything else group 1 established held exactly: one element in 1429 carries
+`__k`, the same wrapper, still Preact.
+
+**The fix was not to correct the string, and this is the durable lesson.** Group 1 *discovered* that
+element by scanning every element for `__k` and getting exactly one hit. The CSS selector was merely
+what that scan returned on that day. The implementation kept the **output** and discarded the
+**method**, which is why a one-character difference in a class name took the entire module to zero.
+
+`find-xtz-api.ts` now scans for the Preact root and walks each candidate until one yields an `xtzApi`.
+The selector was **dropped entirely** rather than kept as a fast path — it is a once-per-`attach()`
+call, and the micro-optimisation had already broken once.
+
+**The reviewer's verification is the part worth remembering.** It reimplemented `findXtzApi` as a pure
+selector lookup **twice** — once with the wrong class, once with the *correct* one — and **both fail,
+16 tests each.** The suite now rejects the selector **method**, not merely the wrong string, because
+the fakes expose only `querySelectorAll`. A test that rejected only `ug-p` would have repeated the
+original mistake one level up.
+
+**What saved the session:** the `reason` string named exactly what was missing, so the Product Owner
+pasted one line and the diagnosis took minutes. Diagnostics are a deliverable. The reviewer's mutation
+battery now treats them as one — degrading either failure message to `"not found"` turns tests red.
+
+#### Generalisation — assessed, deliberately NOT implemented here
+
+Group 1's other findings carry the same shape of risk: `_xtzMainWasmModule`'s callback names, the
+six-argument position layout, and the `0`/`1` transport values were all recorded in **one session**,
+exactly as `ug-p` was. Worker and reviewer agree there is no scan-shaped fix for the callback names —
+`__k`/`__c` are *framework conventions*, whereas `onPlaybackStatusChanged` is UG's own application-level
+name with no structural invariant to look for.
+
+The reviewer pushed back usefully on one point: **"no scan-shaped fix" is too pessimistic, because the
+half of the scan that saved this session was the *reporting*, not the finding.** A bare
+`hasOwn(module, name)` check yields "missing"; enumerating the module's own `on*` keys in the failure
+message yields the answer.
+
+**Carried to 3C as candidate scope, subject to the Product Owner's call — not implemented in 3B:**
+
+1. An **enumerated callback-existence check** at attach: `has no own onPlaybackSecondResponse; it does
+   have: …`. It should **fail `attach()`**, because a partially-hooked interop reporting success is
+   the worst outcome available.
+2. An **arity warning** on the position event. Group 1 measured **6** args; `decode-position.ts` only
+   asserts `> 3`, so a reshape to four differently-meaning args passes silently today. Two lines.
+
+**Recorded for a later group, not 3C:** on rejecting an unrecognised transport value the state never
+updates, so a future third value would make TabSpot go inert while logging to a console nobody
+watches. **"Logged" is not "visible"** — that is a `synchronized-playback` concern ("Failure to play
+the recording is visible"), not a group 3 one.
+
+**Residual accepted risk:** true semantic drift in the position args — UG reordering them — is not
+practically discoverable without a live differential re-measurement of the kind group 1 performed.
+
 ## NEXT
 
-**Resume point: the Product Owner's live verification of block 3B.** Tasks 3.2, 3.3 and 3.4 are
+**Resume point: the Product Owner's live verification of block 3B — RE-RUN from step 0 after the entry-point fix.** Tasks 3.2, 3.3 and 3.4 are
 implemented, reviewed and committed, but **deliberately NOT ticked** — their correctness cannot be
 settled by automated gates, and the workflow reserves that call for the Product Owner.
 Branch `change/add-spotify-playalong`, working tree clean, **13/46 ticked**, 11 commits, **none pushed**.

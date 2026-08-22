@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createUgInterop } from './create-ug-interop.ts';
-import { UG_HOST_SELECTOR } from './find-xtz-api.ts';
 import type { Logger } from './logger.ts';
 import type { PollScheduler } from './poll-loop.ts';
 
@@ -37,12 +36,13 @@ function fakeLogger(): Logger & { warnings: string[] } {
 }
 
 /**
- * Builds a synthetic page: a document whose `querySelector(UG_HOST_SELECTOR)` returns a
- * Preact-shaped host wrapping a component with an own `xtzApi`, whose `_xtzMainWasmModule` is the
- * object under test. `xtzApi`'s methods talk to the wasm module the way the live engine was measured
- * to: `requestPlaybackSecond()` and `setGeneralVolume()` synchronously invoke the corresponding
- * callback on the wasm module, exactly as `onPlaybackSecondResponse` and
- * `onGeneralAudioStateChanged` were measured to fire live.
+ * Builds a synthetic page: a document whose `querySelectorAll('*')` scan turns up one element
+ * carrying an own `__k` — a Preact-shaped host wrapping a component with an own `xtzApi`, whose
+ * `_xtzMainWasmModule` is the object under test. `xtzApi`'s methods talk to the wasm module the way
+ * the live engine was measured to: `requestPlaybackSecond()` and `setGeneralVolume()` synchronously
+ * invoke the corresponding callback on the wasm module, exactly as `onPlaybackSecondResponse` and
+ * `onGeneralAudioStateChanged` were measured to fire live. Other, unrelated elements are mixed into
+ * the scan so the fake exercises the same "scan finds the one that matters" path the live page does.
  */
 function fakePage() {
   const wasmModule: WasmModuleStub = {};
@@ -64,9 +64,11 @@ function fakePage() {
 
   const host = { __k: [{ __c: { xtzApi } }] };
   const document = {
-    querySelector: vi.fn((selector: string) =>
-      selector === UG_HOST_SELECTOR ? host : null,
-    ),
+    querySelectorAll: vi.fn(() => [
+      { tagName: 'DIV', className: 'unrelated' },
+      host,
+      { tagName: 'SPAN', className: '' },
+    ]),
   } as unknown as Document;
 
   return {
@@ -85,9 +87,9 @@ function fakePage() {
 }
 
 describe('createUgInterop', () => {
-  it('fails when no element matches the UG host selector', () => {
+  it('fails when no element in the scan carries an own __k', () => {
     const document = {
-      querySelector: vi.fn(() => null),
+      querySelectorAll: vi.fn(() => [{ tagName: 'DIV' }, { tagName: 'SPAN' }]),
     } as unknown as Document;
 
     const result = createUgInterop(document);
@@ -98,7 +100,7 @@ describe('createUgInterop', () => {
   it('fails when xtzApi has no _xtzMainWasmModule', () => {
     const host = { __k: [{ __c: { xtzApi: {} } }] };
     const document = {
-      querySelector: vi.fn(() => host),
+      querySelectorAll: vi.fn(() => [host]),
     } as unknown as Document;
 
     const result = createUgInterop(document);
