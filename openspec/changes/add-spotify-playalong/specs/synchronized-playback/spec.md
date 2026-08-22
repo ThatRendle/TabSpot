@@ -57,6 +57,20 @@ along to the record, and the synth is neither wanted nor useful alongside it.
 - **THEN** the Spotify recording is audible
 - **AND** UG Pro's synth produces no sound
 
+### Requirement: A rewind on the tab realigns the recording once, not silently ignored
+
+On an active tab, a rewind during playback SHALL be treated as a new starting point: the paired
+recording SHALL move to the point corresponding to the tab's new position and continue playing from
+there, exactly as after any other start. This is a single re-alignment at the moment of the rewind, not
+ongoing correction through the rest of the song — keeping the tab and recording aligned continuously is
+outside this change.
+
+#### Scenario: Rewinding mid-playback
+
+- **WHEN** the user rewinds an active, playing tab to an earlier position
+- **THEN** the paired recording moves to the point corresponding to the tab's new position
+- **AND** playback continues from there, as after any other start
+
 ### Requirement: Failure to play the recording is visible
 
 If the paired recording cannot be played, TabSpot SHALL make that plain rather than animating the

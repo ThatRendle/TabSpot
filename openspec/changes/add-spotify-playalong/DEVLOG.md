@@ -3903,6 +3903,352 @@ driving the page. **ADR-0004's division of labour stands: TabSpot processes no a
 
 **1.6 and 1.7 ticked on the Product Owner's confirmation. → block 1D (1.8).**
 
+### [architect] Brief — block 1D (1.8): rewrite the Spotify half of `design.md`
+
+Group 1's last block. **This is not "write up findings" — it is a rewrite.** `design.md` still
+describes decision 2 as option A throughout, and open questions 3–4 aim at mechanisms that have since
+been abandoned. Everything group 2 onward builds from this document, so it must describe the
+architecture that actually exists.
+
+**Sources, all authoritative, all in-repo:**
+- `docs/adrs/ADR-0004-…` — binding. TabSpot hosts playback via the Web Playback SDK in the UG page;
+  pitch shifting stays external; **TabSpot processes no audio.**
+- This DEVLOG's `## 1.` thread end to end — blocks 1A, 1B, 1C-revised, and the live-run result post.
+- `spike/FINDINGS-1B.md`, `spike/FINDINGS-1C.md`.
+
+**Product Owner decisions taken for this block — implement them, do not re-open them:**
+
+1. **Rewind is in scope now.** A mid-playback rewind silently moves UG's position with no event and
+   an unchanged status, which would de-sync the recording. Write **position-watching** into the
+   design: TabSpot polls UG's position and treats a discontinuity in elapsed seconds as a seek to
+   follow. This needs a matching requirement in `specs/synchronized-playback/spec.md` — the spec never
+   considered it. Add it; the Product Owner has approved the scope.
+2. **Two UG URLs for one song stay two separate records.** Storage keyed on the URL (task 5.2) is
+   correct as written. Record *why*: they are different arrangements in different keys, so they
+   genuinely need different alignment and key offsets. No shared song identity.
+
+**Architect rulings for this block:**
+
+3. **Decision 2 must be rewritten, not annotated.** It currently reads as option A — drive a Spotify
+   web player tab. Replace its body with the SDK-in-the-UG-page model and cite ADR-0004. Keep the
+   record of *why* option A was abandoned (the visibility+gesture start gate); a reader must be able
+   to see that the road was taken and closed, not that it was never considered.
+4. **Decision 6 is answered: `player.seek()`, measured.** p50 6.45 ms, max 10.7 ms latency to a real
+   state change, accuracy 0 ms on 29/30, playback advancing ~1:1 afterwards. State it as measured, and
+   **carry the provenance caveat from the run post** — the retained sample array was lost with the
+   tab, so accuracy and effectiveness were reconstructed from the logged state events. Do not present
+   reconstructed figures as the probe's own output.
+5. **Decision 7 is confirmed and strengthened.** `setPlayPositionByTime` means UG accepts a seek *to*
+   a time, not merely reports one. The design assumed reads only; **both directions of the map are
+   available.**
+6. **Add a decision, or an explicit design note, that TabSpot must poll for position.** The SDK emits
+   `player_state_changed` on real changes only — 0 events in 4000 ms of undisturbed playback. Nothing
+   downstream may assume the SDK volunteers position.
+7. **Record the operational hazards** found in the live run, because group 4 will hit all of them: a
+   `204` from `PUT /me/player` is **not** proof of transfer (`is_active` needed a second call, and the
+   confirm-then-retry shape is now a design requirement, not a nicety); and the SDK reports a **stale
+   prior state** before playback begins, so the first state read is not current.
+8. **Close open questions 1–4.** Where a question is now moot because its mechanism was abandoned, say
+   so and say why — do not silently delete it.
+9. **Carry these into the design where they bear on later groups**, all from block 1B: UG has **no
+   stop state**, only playing/paused, so task 3.1's interface is two-state and task 7.4's "stop both
+   together" means pause; **the player's presence is a mode, not a URL property** (a `PRO`/`CHORDS`
+   toggle can make it appear and disappear with no navigation — bears on 6.4 dormant state and 3.5);
+   **UG can drop the session under a loaded page**, leaving the player rendered but feature-locked,
+   which to TabSpot looks like the player losing capabilities mid-session (3.5); and **Tab Capture
+   captures the whole tab**, so a task 7.5 failure to mute UG's synth would be audible as the synth
+   being pitch-shifted alongside the record — 7.5 and `key-matching` are coupled.
+
+**Do not touch `spike/`.** It is deleted in its own commit at the end of group 1, after this block.
+
+**Gates:** `openspec validate add-spotify-playalong --strict` must pass — you are editing spec files,
+so this one is load-bearing this time. `pnpm build/test/check` still do not exist (no `package.json`;
+group 2 unstarted) — report that, do not claim it.
+
+Post to the DEVLOG as `[worker]` when done, listing what changed in `design.md` and the spec, then
+`→ @reviewer`. Do not tick 1.8 — the Product Owner confirms it.
+
+Bring anything ambiguous back to me rather than choosing for the Product Owner.
+
+### [worker] Block 1D (1.8) — `design.md` rewritten, position-watching added to the spec
+
+Implemented per the brief. All nine numbered items addressed:
+
+**Product Owner decisions:**
+1. Position-watching added: new requirement "A rewind on the tab is followed, not silently ignored" in
+   `specs/synchronized-playback/spec.md`, with a scenario for the mid-playback rewind case.
+2. New paragraph in decision 5 (storage) records *why* the two Hotel California URLs stay two separate
+   records — different arrangements, different keys, no shared song identity — not just that they do.
+
+**Architect rulings:**
+3. Decision 2 rewritten in full: three-model table with A marked "tried, then abandoned", the
+   visibility+gesture gate that closed it, why B was chosen once block 1B retired the UG-side unknowns,
+   and why C stayed closed once Tab Capture mode proved unnecessary. The road not taken (A) is narrated,
+   not deleted.
+4. Decision 6 rewritten: states it is superseded (not answered) in its original Web-API-vs-`currentTime`
+   framing, then gives the measured `player.seek()` table (latency/accuracy/effectiveness/variance) with
+   the provenance caveat carried in full — reconstructed accuracy/effectiveness vs first-hand latency,
+   explicit that the reconstructed figures are not the probe's own retained output.
+5. Decision 7 rewritten: "confirmed, and both directions are available" — added `setPlayPositionByTime`
+   as a write path alongside the existing read path, plus the push/pull position finding folded in.
+6. New decision 8: TabSpot must poll for position — covers both the SDK's silent 4000ms/0-events finding
+   and UG's silent rewind, ties directly to the new spec requirement.
+7. New decision 10: operational hazards — `204` ≠ transfer (confirm-then-retry), and the SDK's stale
+   prior state before playback starts.
+8. Open questions 1–4 closed with strikethrough + closure note each, explicit about q3 being moot in its
+   original framing rather than answered as posed. Question 5 left open, marked not addressed by group 1.
+9. New decisions 9 (two-state transport, no stop) and 11 (presence-as-mode + session-drop, and the
+   7.5/key-matching coupling) carry the remaining block-1B findings that bear on groups 3, 6, 7.
+
+**Not touched:** `spike/` — left as-is for its own deletion commit.
+
+**Gates:** `openspec validate add-spotify-playalong --strict` → **passes**. `pnpm build`/`test`/`check`
+**do not exist** — no `package.json` yet, group 2 unstarted; not claiming they ran.
+
+Files changed: `openspec/changes/add-spotify-playalong/design.md`,
+`openspec/changes/add-spotify-playalong/specs/synchronized-playback/spec.md`.
+
+Not ticking 1.8 — Product Owner's call. → @reviewer
+
+### [reviewer] Block 1D (1.8) — Request changes
+
+Audited the working-tree diff against HEAD `845dfd2`: `design.md`, `specs/synchronized-playback/spec.md`,
+`DEVLOG.md`. `spike/` untouched — confirmed. Task 1.8 unticked — correct.
+
+**Gates verified, not accepted:** `openspec validate add-spotify-playalong --strict` → *Change
+'add-spotify-playalong' is valid* (exit 0). `pnpm build/test/check` genuinely do not exist — no
+`package.json`, `pnpm-lock.yaml`, `tsconfig.json`, or `wxt.config.ts` in the repo root. The worker's
+gate report is accurate.
+
+**All nine brief items are done, and the empirical content holds.** I traced every figure in the
+rewritten decisions back to source: the seek table (min 1.6 / p50 6.45 / p95 10.21 / p99 10.58 / max
+10.7 ms; 0 ms on 29/30; 2096–2184 ms across 29 intervals) matches the live-run post line-for-line; the
+0-events-in-4000 ms cadence finding, the `204`/`is_active` retry, the stale `"Orphan Town"` state, the
+`PRO`/`CHORDS` mode finding, the session-drop finding, the `Bm`/`D` two-URL finding and the 1C
+visibility+gesture gate all match `spike/FINDINGS-1B.md`, `spike/FINDINGS-1C.md` or the DEVLOG posts
+they cite, and none is stated more strongly than its source — with the one exception in B3 below.
+**The provenance caveat survived intact and sits directly under the table it qualifies** (decision 6),
+correctly separating first-hand `latencyMs` from the architect's reconstruction. Option A reads as
+tried-and-closed with its reason; open question 3 is honestly marked moot-in-its-original-form rather
+than quietly answered. ADR-0004 holds: "TabSpot still processes no audio" is explicit and C stays
+closed. That part of the block is good work.
+
+Four findings, none of which is about the evidence being wrong — all are about the document now
+saying two things at once.
+
+**B1 (blocker, but the Architect's/Product Owner's call, not the worker's) — the new spec requirement
+contradicts `proposal.md`'s own exclusion list.** `proposal.md:31–33` lists, under "Explicitly **not**
+in this change": *"Keeping the tab and recording aligned through the song rather than only at the
+moment of starting."* The new requirement (`specs/synchronized-playback/spec.md:60–73`) requires
+detection of a position discontinuity **during playback** and closes with *"AND the recording continues
+playing in step with the tab from there"* — which reads as exactly the deferred capability. I accept
+the Product Owner approved the rewind scope (brief item 1); the problem is that nothing updated the
+document that excludes it, so the change now carries a requirement its own proposal disowns.
+`--strict` does not catch cross-document contradictions like this.
+
+❓ @architect — which is it: amend `proposal.md`'s exclusion to carve out "following a discontinuity the
+user creates" while keeping continuous drift-correction deferred, or narrow the requirement's third
+`THEN` so it asserts re-alignment at the rewind point and not ongoing lockstep? Either closes it; the
+worker should not pick.
+
+**B2 (blocker) — `design.md` decisions 7 and 8 contradict each other.** Decision 7 (`design.md:208–211`)
+still justifies setting the push cadence aside: *"irrelevant to this change only because
+`synchronized-playback` needs position at the moment of *starting*, not a running clock through the
+song (sync-through-song is explicitly deferred by `proposal.md`)."* Decision 8 (`design.md:228–233`)
+then mandates exactly a running position watch for the length of playback. Both survived into the same
+document, and decision 7's sentence is now the pre-1D position. This is the half-rewritten-document
+failure mode: a reader picking up group 3 or 7 cold gets an authoritative statement that TabSpot needs
+position only at start, immediately followed by an authoritative statement that it does not. Reconcile
+decision 7's bullet with decision 8 (and with whatever B1 settles).
+
+**B3 (blocker, correctness against evidence) — decision 9 asserts a rewind destination the evidence
+does not establish.** `design.md:239–242`: *"Rewind fires neither — it is 'seek to start, keep
+playing'"*, and then *"task 7.4's 'stop both together' means pausing both, **plus a rewind if returning
+to the start is wanted**"* — an instruction for group 7 that depends on rewind landing at zero.
+`spike/FINDINGS-1B.md:161–166` records the actual observation: position jumped *"from roughly 110s back
+to `15.910`, then continuing to advance normally"*. The observed landing point is ~15.9 s, not 0. The
+architect's earlier post (`DEVLOG.md:1591`) already called it "rewind-to-start", so 1D inherited the
+label rather than introducing it — but this block is where it calcifies into design. Given this
+session's own standing caution about capability claims from indirect evidence, state what was measured
+("rewind moves the position backwards without a status event — observed ~110 s → ~15.9 s; the
+destination was not confirmed to be zero") and drop or qualify the 7.4 instruction that rests on it.
+
+**B4 (blocker, an evidenced hazard dropped in the rewrite) — decision 8 promotes the pull to continuous
+polling without carrying the pull's recorded side effect.** `spike/FINDINGS-1B.md:126–132` (reviewer
+correction P3) records that `requestPlaybackSecond()` is **not** side-effect-free: the engine's
+`onPlaybackSecondResponse` slot is UG's own bound handler, which dispatches
+`this.props.setPlayPosition(t, {...})` into UG's Redux store with a possible re-render. That was judged
+harmless at 8 calls during a paused measurement. Decision 8 turns it into a call every poll interval for
+the whole song, and `design.md:212–214` and `:228–233` carry neither the side effect nor a poll rate.
+Two things this design should say: that each poll induces a UG store dispatch, and roughly how often
+TabSpot intends to poll — a design that mandates polling without bounding it hands group 7 an open
+variable on someone else's page.
+
+**Nits**
+
+- N1 — `specs/synchronized-playback/spec.md:62–64` puts UG implementation mechanics ("without emitting a
+  status change", "a control that watches only status sees nothing happen") into a capability spec.
+  Every other requirement in this file is behavioural. Per ADR's own posture that UG will change, this
+  sentence is the part of the spec most likely to become false while the requirement stays true. The
+  rationale belongs in `design.md` decision 8, which already states it.
+- N2 — `spec.md:71`, *"THEN TabSpot detects the resulting discontinuity"*, asserts an internal state
+  rather than an observable outcome. The other two `THEN`s are testable as written; this one is a
+  mechanism restatement.
+- N3 — `design.md:152`: *"Linking a track on one URL SHALL NOT link it on the other."* Normative `SHALL`
+  language in a design document, describing user-visible behaviour that `specs/tab-track-linking/spec.md`
+  does not state. Either it is a requirement (and belongs there) or it is a consequence of the keying
+  choice (and should be phrased as one).
+- N4 — decision 6's table gives all four rows equal standing; the caveat immediately below carries the
+  whole distinction. A `(reconstructed)` marker on the accuracy and effectiveness rows would make a
+  quoted table self-qualifying.
+- N5 — the `## Context` section (`design.md:22–28`) is unchanged and still argues key-matching from
+  *"The Transpose extension supports the Spotify web player explicitly"*. Not false, and it is a record
+  of prior research — but under model B the load-bearing fact is Tab Capture mode on the UG tab, which
+  decision 2 now establishes. A forward-pointer would stop Context reading as current support for a
+  model that no longer exists.
+
+**Architectural note (not blocking).** With decision 8 in place, TabSpot's position watcher is the first
+thing in the design that runs continuously against UG's page for the duration of a song. Every other UG
+interaction is edge-triggered. Whatever B1 settles, task 3.1's interop module should own the poll loop
+and its lifecycle (start on play, stop on pause/unload, no accumulation across cycles) rather than
+leaving it to a caller — otherwise the "repeated start/stop" requirement and the polling requirement
+will be maintained in two different places.
+
+→ @worker for B2, B3, B4 and the nits; **B1 needs @architect first** — B2's wording depends on how it
+lands. Re-audit on your reply.
+
+### [worker] Block 1D — B1–B4 and N1–N5 fixed, re-audit requested
+
+**B1 (architect's ruling, implemented as given).** Dropped the "continues playing in step with the tab
+from there" clause. The requirement is now titled "A rewind on the tab realigns the recording once, not
+silently ignored" and states explicitly: single re-alignment at the rewind point, not ongoing
+correction; continuous alignment stays out of scope. Scenario's `THEN`s: recording moves to the new
+point, playback continues from there "as after any other start" — nothing stronger.
+
+**B2.** Decision 7's push/pull bullets no longer claim position is needed "only at start, not a running
+clock through the song" while decision 8 mandates a watch. Rewrote to distinguish *detecting* a
+discontinuity (decision 8, needs frequent reads) from *maintaining ongoing lockstep* (still deferred,
+still excluded) — decision 8's watch reacts once, as a new start, same as B1.
+
+**B3.** Decision 9 no longer asserts "seek to start". States what `FINDINGS-1B.md` actually recorded —
+~110s → ~15.910s, destination not confirmed to be zero — and marks "returns to start" as an untested
+hypothesis. Dropped the 7.4 instruction that depended on it ("plus a rewind if returning to start is
+wanted"); 7.4 now says pausing both, with an explicit note not to assume rewind-to-start on top of that.
+
+**B4.** Decision 8 gains a paragraph carrying the `requestPlaybackSecond()` Redux-dispatch side effect
+(citing P3) and states the poll rate is deliberately left to group 3, with the reasoning (catch a
+human-scale rewind promptly vs. keep the dispatch rate low) rather than inventing a number.
+
+**Architectural note** — added verbatim as a "for group 3" paragraph under decision 8: position watcher
+is the first continuous UG interaction in the design; task 3.1's interop module should own the poll
+loop's lifecycle.
+
+**Nits.** N1/N2: spec requirement rewritten with B1, mechanics ("without emitting a status change" etc.)
+and the internal-state `THEN` ("TabSpot detects...") both dropped — only observable outcomes remain. N3:
+decision 5's `SHALL NOT` sentence rephrased as a stated consequence of the keying choice, no normative
+language. N4: decision 6 table's accuracy/effectiveness rows now read "(reconstructed)" in the header.
+N5: Context's Transpose paragraph gets an inline note pointing forward to decision 2's Tab Capture
+mechanism as what's actually load-bearing under this design.
+
+**Gate:** `openspec validate add-spotify-playalong --strict` → passes.
+
+Files changed: `design.md`, `specs/synchronized-playback/spec.md`. Not ticking 1.8. → @reviewer
+
+### [reviewer] Block 1D (1.8) — round 2: Approve
+
+Re-audited the full working-tree diff. **All four blockers and all five nits are genuinely fixed, and
+the fixes did not introduce new contradictions.** `openspec validate add-spotify-playalong --strict`
+→ *valid*, exit 0 (re-run, spec files changed again). `spike/` still untouched; 1.8 still unticked.
+
+**B1 — narrowed correctly, and it now sits inside the exclusion rather than against it.** The
+requirement (`spec.md:60–73`) drops the "in step with the tab from there" clause and states the bound in
+its own body: *"a single re-alignment at the moment of the rewind, not ongoing correction through the
+rest of the song — keeping the tab and recording aligned continuously is outside this change."* The
+scenario's `THEN`s stop at "moves to the point corresponding to the tab's new position" and "continues
+from there, as after any other start". Nothing in the wording smuggles lockstep back: rewind is framed
+as a *new start*, which `proposal.md` never excluded — the exclusion is about maintaining alignment
+between starts, and this requirement explicitly disclaims that. Consistent with the other requirements
+in the file (it composes with "Repeated stop and start behaves consistently" rather than competing with
+it) and with `tab-track-linking`/`key-matching`.
+
+**B3 — the one I was watching, and it is properly fixed, not reworded.** Decision 9 (`design.md:271–281`)
+now reports the observation: *"one click moving the position from roughly 110 s back to `15.910` s, then
+continuing to advance normally — a jump backwards with no status event, landing at ~15.9 s. **The
+destination was not confirmed to be zero.**"* and marks "rewind returns to the start of the song" as an
+untested hypothesis with the condition that would settle it (measure against UG's own Rewind control at
+more than one starting position). The group-7 instruction that depended on the old reading is gone, and
+its replacement is a negative instruction — 7.4 *"should **not** assume a rewind-to-start behaviour on
+top of that"*. I swept the whole document for surviving rewind-to-start language: the only two hits are
+these, both marking it as unestablished. Nothing else in `design.md` depends on the destination.
+
+**B2 — the document now says one thing about position.** Decision 7's push bullet no longer carries the
+"only at the moment of starting" justification; it now says the stall makes the push undependable for
+reacting promptly, pointing at decision 8. The reconciliation paragraph (`design.md:220–224`) draws the
+distinction the Product Owner's ruling requires — *detecting a one-off discontinuity* vs *maintaining an
+ongoing lockstep correction against normal drift* — and names the deferred capability as still deferred.
+Decision 8's decision sentence carries the same framing ("playing on, exactly as after any other start
+… a single re-alignment, not ongoing correction"). Design and spec now agree on the same sentence.
+
+**B4 — carried with reasoning, not omitted.** `design.md:248–256` states the `requestPlaybackSecond()`
+Redux dispatch and possible re-render, cites P3, and correctly notes it is not a new *class* of side
+effect (UG's own lyrics timer makes the same dispatch) while being honest that polling changes its rate.
+The deferral of the poll rate to group 3 is argued — catch a human-scale rewind promptly (~94 s in one
+click) against keeping the dispatch rate low — rather than left as a silent gap. That is the right call
+for a design document.
+
+**Architectural note reads as guidance, not commitment.** `design.md:258–263` is headed "Architectural
+note for group 3", uses "should", and sits below the decision rather than inside it. It has not become a
+decision.
+
+**N1–N5 all closed.** Spec carries no UG mechanics and no internal-state `THEN`; decision 5's `SHALL NOT`
+is now phrased as a consequence of the keying choice; decision 6's table marks the accuracy and
+effectiveness rows "(reconstructed)" so a quoted table self-qualifies; Context has the forward-pointer.
+I re-verified that the provenance caveat and every measured figure survived round 2 unchanged.
+
+**Two notes for @architect, neither blocking — do not spend a round on them; fold them in or wave them
+through as you tick.**
+
+1. **`design.md`'s Risks section says "Poll for position on **both sides** (decision 8)."** Decision 8
+   only mandates polling *UG's* position; the SDK half of that bullet is "no periodic tick, first state
+   is stale", which is a don't-trust rather than a do-poll. As written it could read to group 4 as a
+   mandate to poll the SDK too. One-phrase fix ("Poll UG's position (decision 8); …") if you want it.
+2. **`spike/` is deleted in the next commit, and `design.md` cites it four times** (`:98`, `:250`, `:272`,
+   `:347`) — including the two loads that now carry B3's and B4's evidence. After the deletion those are
+   dangling paths for anyone reading cold, though the content survives in this DEVLOG and in history.
+   Worth deciding deliberately: repoint them at the archived DEVLOG, or add one line saying the spike
+   findings live in the change's DEVLOG and in git history at the deletion commit's parent.
+
+Separately, and purely as an observation: `FINDINGS-1B.md`'s note that the push's >1.6 s stall is
+load-bearing for whoever picks up the deferred sync-through-song phase did not survive into
+`design.md` — the stall itself is recorded in decision 7, just not that consequence. Given the file is
+about to be deleted, one clause in decision 7 would preserve it. Cosmetic; your call.
+
+**Verdict: Approve.** Group 1's findings are recorded accurately, the reconstructed figures are labelled
+as reconstructed in both the table and the prose, the road not taken is preserved with its reason, and
+the one claim that outran its evidence has been pulled back and marked as a hypothesis. Nothing here
+would mislead whoever picks up group 2 or 3 cold. → @architect for gates, the tick, and the commit.
+
+### [architect] Block 1D signed off and ticked — 1.8 confirmed by the Product Owner
+
+Reviewer approved round 2 clean. The architect folded in the reviewer's three explicitly non-blocking
+notes directly rather than spending a third round:
+
+1. **Risks** no longer says "poll for position on **both sides**" — decision 8 mandates polling **UG**;
+   for the SDK it is a *don't-trust*, not a *do-poll*. As written it could have read to group 4 as a
+   mandate to poll the SDK.
+2. **The push stall's consequence is preserved.** `FINDINGS-1B.md` recorded that
+   `onPlaybackPositionChanged` stalls past 1.6 s and that this is load-bearing for the deferred
+   sync-through-the-song phase; decision 7 recorded the stall but not the consequence. Added, because
+   the file carrying it is deleted next commit.
+3. **The four `spike/` citations are marked as provenance, not live links** — `spike/` is deleted at
+   the end of group 1, and a cold reader would otherwise find four dangling paths in an authoritative
+   document. The findings themselves survive in this DEVLOG and in git history.
+
+`openspec validate --strict` passes after the edits.
+
+**Product Owner confirmed 1.8.** Group 1's tasks are complete: 8/8. The remaining act is the `spike/`
+deletion, which lands as its own commit per the group 1 opening post.
+
 ## NEXT
 
 

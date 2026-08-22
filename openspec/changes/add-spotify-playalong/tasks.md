@@ -17,7 +17,7 @@ If group 1 cannot be completed, stop and revisit `design.md` — TabSpot needs a
 - [x] 1.7 Confirm the external pitch shifter's Tab Capture mode shifts the SDK's audio in the UG tab
       page and preserves timing, and that it coexists with TabSpot driving that page (ADR-0004) —
       Tab Capture on UG's own synth is already confirmed working by the Product Owner
-- [ ] 1.8 Write the findings into `design.md`, closing open questions 1–4 and confirming or revising
+- [x] 1.8 Write the findings into `design.md`, closing open questions 1–4 and confirming or revising
       decisions 6 and 7
 
 ## 2. Project setup

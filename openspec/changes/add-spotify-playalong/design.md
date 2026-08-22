@@ -26,6 +26,10 @@ audio, captured downstream of decryption, which the extension then reconnects th
 `AudioContext`. This is a documented, supported API. The Product Owner has also run this exact
 arrangement — Transpose shifting the YouTube audio that Songsterr syncs its cursor to — for years
 without the synchronisation breaking, which is direct evidence that the mechanism preserves timing.
+*(This research predates ADR-0004 and describes the extension's `open.spotify.com` support
+specifically. Under the model this document now settles on, the load-bearing fact is different — the
+extension's Tab Capture mode, which shifts a tab's audio generally and was confirmed live against the
+UG page itself — see decision 2.)*
 
 **Has anyone read UG Pro's interactive player state?** No trace of it. All 36 repositories under the
 GitHub `ultimate-guitar` topic, and the wider scraper ecosystem, deal with chord and text tabs:
@@ -70,27 +74,52 @@ untested instinct precisely so it could be argued rather than assumed; the argum
 Scope is Chromium (Chrome/Edge). Firefox and Safari are not required by any requirement — this is a
 single-user tool on one machine — and `tabCapture` behaviour differs across engines.
 
-### 2. Spotify control model — drive the Spotify web player tab (option A)
+### 2. Spotify control model — TabSpot hosts playback via the Web Playback SDK, injected into the UG tab page
 
-Considered, with the Product Owner, three models:
+**Superseded once, by ADR-0004.** Three models were considered, with the Product Owner:
 
 | | Model | Verdict |
 |---|---|---|
-| **A** | `open.spotify.com` plays in a tab; TabSpot drives it; the existing pitch-shift extension shifts it | **Chosen** |
-| B | TabSpot hosts playback itself via the Web Playback SDK | Rejected for now |
-| C | B, plus TabSpot performing its own pitch shifting via `tabCapture` + `AudioContext` | Rejected for now |
+| A | `open.spotify.com` plays in a tab; TabSpot drives it; the existing pitch-shift extension shifts it | **Tried, then abandoned** |
+| **B** | TabSpot hosts playback itself via the Web Playback SDK, injected into the UG tab page | **Chosen** |
+| C | B, plus TabSpot performing its own pitch shifting via `tabCapture` + `AudioContext` | Rejected |
 
-**Chosen A** because both genuine unknowns sit in the *UG* half of the system, and A is the only
-option that allows attacking them without simultaneously building an audio engine. It preserves a
-fallback already proven in years of real use, and a failed UG spike costs days rather than weeks.
+**Model A was chosen first**, and for a sound reason at the time: both genuine unknowns sat in the UG
+half of the system, and A was the only option that let TabSpot attack them without simultaneously
+building an audio engine. It also preserved a fallback proven in years of real use.
 
-C is arguably the better end state — self-contained, best sync and key handling in one system — and
-is deliberately left reachable. If seek precision proves too loose in practice, B and C remain open,
-and by then the required precision will be known rather than guessed.
+**A was closed by measurement, not preference.** Block 1C found that Spotify's web player gates
+playback *initiation* on tab visibility plus a genuine human gesture — an anti-fraud measure against
+scripted play counts. Once started, a hidden tab plays perfectly (1:1 with wall clock, sustained 25 s
+hidden via picture-in-picture); the gate is on starting, not on playing. That is fatal specifically
+for `synchronized-playback`, which needs the dozens of stop/start cycles a practice session involves
+(task 7.6) — under A, every restart would need the Spotify tab foregrounded and physically clicked,
+while the whole premise is that the user is looking at the UG tab. Full measurement in
+`spike/FINDINGS-1C.md`; the decision record is `docs/adrs/ADR-0004-tabspot-hosts-playback-and-pitch-shifting.md`.
 
-**Trade-off accepted and recorded:** A makes a must-have requirement depend on a third-party
-extension outside the Product Owner's control. This was raised explicitly and accepted as the right
-trade for a first version.
+> **On the `spike/` citations in this document.** `spike/` is throwaway and is deleted in its own
+> commit at the end of group 1, so the four `spike/FINDINGS-*.md` paths cited here (this decision, and
+> decisions 7, 8 and 9) do not resolve in the working tree after that. They are kept as provenance,
+> not as live links: every finding they carry is reproduced in this change's `DEVLOG.md` under `## 1.`,
+> and the files themselves remain in git history up to the deletion commit.
+
+**Chosen B** once block 1B retired the UG-side unknowns — UG's player is reachable, exposes elapsed
+time and bar index, offers a synchronous sub-millisecond position read, and its synth can be muted.
+With the dominant risk gone, B's audio-engine cost was no longer being avoided for nothing, and B is
+the only model that can satisfy task 7.6's repeated starts: the human gesture that unlocks playback is
+spent naturally, in the UG page the user is already clicking in, rather than fought in a second tab.
+
+**Pitch shifting is unchanged by this move.** It stays external — the Product Owner tested the
+existing extension's **Tab Capture mode**, which captures a tab's audio generally rather than
+targeting `open.spotify.com` specifically, against the SDK's audio playing inside the UG page, and it
+shifted pitch correctly (task 1.7). **TabSpot still processes no audio.** This is what closed C: C
+existed only as a hedge against B stranding `key-matching`; once the hedge proved unnecessary, C would
+have meant building an audio engine to replace something already working, for no gain.
+
+**Trade-off accepted and recorded — carried across the supersession, now slightly larger.** Both A and
+B make a must-have requirement depend on a third-party extension outside the Product Owner's control.
+Under B it additionally needs Tab Capture mode explicitly enabled and extra permissions granted — setup
+a future user would have to repeat. Raised with the Product Owner and accepted both times.
 
 ### 3. Language — TypeScript, with no UI framework
 
@@ -124,22 +153,50 @@ on the UG tab's identity derived from its URL.
 machine, so cross-device sync buys nothing while imposing an 8 KB-per-item quota and conflict
 semantics.
 
-### 6. Spotify seek mechanism — deferred to the spike
+**Confirmed live: the same song can have two Pro tab URLs, and they stay two separate records.**
+Block 1B found `hotel-california-official-1910943` (key `Bm`) and `hotel-california-guitar-pro-3588305`
+(key `D`) both carrying interactive players for "the same song" in the everyday sense. Keying storage
+on the tab's URL — as task 5.2 already does — means each gets its own record, with no shared song
+identity linking them. This is correct, not an accidental consequence of the keying choice: the two
+tabs are different arrangements in different keys, so they genuinely need independent alignment
+correction and key offsets. It follows that linking a track on one URL has no effect on the other —
+a consequence of the keying choice, not a separately stated requirement.
 
-Two ways exist to move the web player's position, differing by roughly an order of magnitude in
-precision:
+### 6. Spotify seek mechanism — `player.seek()`, measured
 
-- **Web API `/me/player/seek`** — documented and stable, but a network round-trip per seek.
-- **Setting `currentTime` on the player's media element** from a content script — instant and precise
-  if such an element is reachable. EME restricts audio *processing*, not necessarily seeking.
+**Superseded, not merely answered, by ADR-0004.** The question this decision originally posed — Web
+API `/me/player/seek` versus setting `currentTime` on `open.spotify.com`'s media element — was framed
+for a model TabSpot no longer uses (decision 2). Neither mechanism is used. The equivalent question
+under the Web Playback SDK is `player.seek()`'s precision, and that has now been measured live, against
+a real UG Pro tab, by the Product Owner: `/tab/eagles/hotel-california-official-1910943`, track
+`spotify:track:40riOy7x9W7GXjyGp4pjAv`, 30 seeks.
 
-Which is available materially affects whether starting from an arbitrary bar feels tight or sloppy.
-**The Web API is the safe default**; the spike decides. Deciding this now would be guessing.
+| Dimension | Result |
+|---|---|
+| Latency to a real state change | min 1.6 ms, p50 6.45 ms, p95 10.21 ms, p99 10.58 ms, max 10.7 ms |
+| Accuracy \|reported − target\| (reconstructed) | 0 ms on 29/30 seeks, 1 ms on the remaining one |
+| Effectiveness (reconstructed) | playback advances ~1:1 from the new position (2096–2184 ms measured across 29 inter-seek intervals) |
+| Variance | tail flat; no outlier beyond 10.7 ms |
 
-### 7. Position mapping — use UG's clock if it has one
+Well inside what starting from an arbitrary bar needs to feel tight.
 
-The proposal assumed position would be computed from cumulative BPM. If UG's player exposes elapsed
-time in any form, UG has already performed that computation, and the mapping reduces to:
+**Provenance — carried forward because it qualifies every figure above.** The probe tab was closed
+before its retained per-sample array (`state.seekSamples`) was exported, so the probe's own
+`accuracyErrorMs`/`advanceRatio` fields are gone. The accuracy and effectiveness figures were
+**reconstructed by the architect from the logged `player_state_changed` events and per-seek console
+lines** — accuracy from each state event's reported position against that seek's target, effectiveness
+from each seek's target against the *next* seek's starting position over the fixed inter-seek gap.
+Same quantities, independently reconstructed — not the probe's own retained output. **Latency alone is
+first-hand**: the probe's own `latencyMs`, logged per seek at measurement time. Treat the accuracy and
+effectiveness numbers as corroborating, not as primary data, if this measurement is ever revisited.
+
+Separately, `activateDevice()` needed a **second** `PUT /me/player` call before `is_active` confirmed
+true — the first returned `204` but the device was not yet active. See decision 10.
+
+### 7. Position mapping — confirmed, and both directions are available
+
+The proposal assumed position would be computed from cumulative BPM. Block 1B confirmed, on live
+measured data, that UG's player exposes elapsed time directly, so the mapping is:
 
 ```
 spotify_time = ug_time × rate + offset
@@ -148,28 +205,140 @@ spotify_time = ug_time × rate + offset
 Two calibration points — one near the start of a song, one near the end — determine both terms,
 handling the intro offset and a tab whose tempo disagrees with the recording. This sits inside what
 `alignment-calibration` already permits, and degrades naturally into the per-section corrections held
-in reserve by the proposal.
+in reserve by the proposal. Computing the map from the tab's tempo data as a fallback is no longer
+needed — see the closure of open question 2 below.
 
-Computing the map from the tab's tempo data remains the fallback if no clock is exposed.
+**Strengthened beyond what was assumed: this map is available in both directions, not just as a
+read.** `xtzApi.setPlayPositionByTime` means UG accepts a seek *to* a time, not merely reports one —
+confirmed live (block 1B's decoded event table). The design had assumed TabSpot would only ever read
+UG's position to derive where Spotify should be; it can equally drive UG's position from Spotify's, or
+from a rewind TabSpot itself detects (decision 8).
+
+UG's position is available two ways, both measured, neither the design anticipated in this shape:
+
+- **Push** — `onPlaybackPositionChanged`, ~5 Hz median (measured gap 201 ms), but **stalls past 1.6 s**
+  at times. Because of the stall, this is not dependable as the sole basis for reacting promptly to a
+  discontinuity; see decision 8. The stall is also load-bearing for the deferred sync-through-the-song
+  phase (`proposal.md`, later phases): a push stream that goes quiet for over a second cannot by itself
+  carry continuous alignment, so that phase will need the pull path too.
+- **Pull** — `requestPlaybackSecond()` → `onPlaybackSecondResponse`, synchronous, sub-millisecond,
+  confirmed live (not cached — 25 ms-apart samples returned 25 ms-apart distinct values). TabSpot calls
+  this at the moment playback starts, and — per decision 8 — as the basis for watching for a rewind.
+
+What this does **not** mean: TabSpot reads UG's position often enough to *notice* a rewind promptly
+(decision 8), but that is detection of a one-off discontinuity, not maintenance of an ongoing lockstep
+correction against normal drift through the song. Continuous alignment through the song stays the
+deferred capability `proposal.md` already excludes; decision 8's watch reacts to a rewind as a single
+re-alignment, the same as any other start, not as a running clock TabSpot keeps correcting against.
+
+### 8. TabSpot must poll for position — neither side volunteers every change that matters
+
+Neither half of the system can be trusted to push every event TabSpot needs to react to:
+
+- **The SDK emits no periodic tick.** `measureBaselineCadence()` observed 0 `player_state_changed`
+  events in 4000 ms of undisturbed Spotify playback — the SDK fires on real changes only, never on a
+  clock.
+- **UG's rewind is a silent seek.** A mid-playback rewind moves UG's position with
+  `onPlaybackStatusChanged` never firing — status alone shows nothing happened. `onPlaybackPositionChanged`
+  *does* fire across the jump, so the discontinuity is detectable, but only by watching position, not
+  status.
+
+**Decision: TabSpot polls UG's position (via the pull, decision 7) and treats a discontinuity in
+elapsed seconds — a jump larger than one poll interval should plausibly produce — as a rewind to
+follow**, driving Spotify to the corresponding time via `player.seek()` and then playing on, exactly as
+after any other start (decision 7; the spec requirement this satisfies is a single re-alignment, not
+ongoing correction). This closes the de-sync hole a status-only design would have: a user rewinding
+mid-practice would otherwise leave the tab and the recording silently apart until the next stop/start
+cycle. `specs/synchronized-playback/spec.md` gains a requirement for this (Product Owner decision,
+task 1.8).
+
+**The poll itself is not free, and this design does not fix its rate.** Each call to
+`requestPlaybackSecond()` is not side-effect-free: its response handler dispatches
+`props.setPlayPosition(...)` into UG's own Redux store, with a possible re-render
+(`spike/FINDINGS-1B.md`, reviewer correction P3) — the same dispatch UG's own lyrics timer already
+makes during playback, so this is not a new *class* of side effect, but polling turns an occasional
+call into one every interval for the length of a song. **The poll rate is deliberately left to group 3
+to choose, not fixed here**: it needs to be fast enough to catch a human-scale rewind promptly (block
+1B's example moved roughly 94 seconds in the time of one click) while keeping the Redux dispatch rate
+low, and that trade-off is an implementation choice against a moving target (how quickly a rewind
+needs to be caught to feel instant), not an architectural one.
+
+**Architectural note for group 3.** This is the first thing in the design that runs continuously
+against UG's page — everything else described so far is edge-triggered (a click, a state change).
+Task 3.1's interop module should own the poll loop and its lifecycle (start on play, stop on
+pause/unload, no accumulation across repeated stop/start cycles) rather than leaving it to a caller,
+or the repeated-start requirement (task 7.6) and the polling requirement end up maintained in two
+places that can drift apart.
+
+### 9. UG's transport is two-state — playing or paused, nothing else
+
+Block 1B enumerated `onPlaybackStatusChanged` against real clicks on UG's own controls: `n=0` on Play,
+`n=1` on Pause. **Rewind fires neither.** UG has no observable stop state — only playing and paused —
+and rewind does not change which of the two applies.
+
+**What rewind does to *position* is narrower than "seek to start", and the design should not claim
+more than what was measured.** `spike/FINDINGS-1B.md` records one click moving the position from
+roughly 110 s back to `15.910` s, then continuing to advance normally — a jump backwards with no status
+event, landing at ~15.9 s. **The destination was not confirmed to be zero.** "Rewind returns to the
+start of the song" is an untested hypothesis, not a finding, until it is measured directly against
+UG's own Rewind control at more than one starting position.
+
+Task 3.1's interop interface should model `playing`/`paused` as the whole transport, not a three-state
+machine with a stop TabSpot would be modelling without UG ever exposing it. Task 7.4's "stop both
+together" means pausing both; it should **not** assume a rewind-to-start behaviour on top of that,
+since the evidence does not establish where UG's rewind lands.
+
+### 10. Operational hazards from the live run — confirm, then retry; never trust the first read
+
+Two shapes the live measurement run hit, both load-bearing for group 4 and neither obvious from the
+SDK's documentation:
+
+- **A `204` from `PUT /me/player` is not proof of transfer.** The measurement run's first activation
+  call returned `204` and `confirmActiveDevice()` still reported `is_active=false`; a second call
+  confirmed it. Group 4 must treat device activation as *confirm, then retry* — never fire-and-forget
+  on a `204`.
+- **The SDK reports a stale prior state before playback begins.** `player_state_changed` fired with a
+  leftover track (`"Orphan Town"`), `paused=true`, and an unchanged position across several events
+  before the linked track actually started. Group 4 must not treat the first state read as current.
+
+### 11. The player's presence and capabilities are not stable properties of a URL
+
+Two findings from block 1B that change what "the player is present" and "the player still works" mean
+for TabSpot:
+
+- **Presence is a mode, not a URL property.** The `-official-` page carries a `PRO`/`CHORDS` toggle
+  that makes the interactive player appear and disappear with **no navigation** — the URL is unchanged
+  either way. Task 6.4 (dormant state) and 3.5 (making failure explicit) must detect this as a mode
+  change on an already-open tab, not assume presence is settled once at page load.
+- **UG can drop the session under a loaded page**, leaving the player rendered but feature-locked
+  without a reload. To TabSpot this looks like the player losing capabilities mid-session — task 3.5
+  must detect it, not assume a rendered player is necessarily a working one.
+
+Task 7.5 (Tab Capture) is coupled to `key-matching` for the same reason decision 2 already notes:
+Tab Capture captures the *whole tab's* audio, so a 7.5 failure to mute UG's synth during play-along
+would be audible as the synth being pitch-shifted alongside the record, not silently absent.
 
 ## Risks / Trade-offs
 
-- **UG Pro's player is proprietary, undocumented, and has no public prior art.** → Spike it before
-  building anything. If play/pause detection, position reading, and synth muting cannot all be
-  achieved, TabSpot needs a different shape and that must be known in days.
+- **UG Pro's player is proprietary, undocumented, and has no public prior art.** → Spiked before
+  building anything (group 1). Play/pause detection, position reading, and synth muting were all
+  achieved; see decisions 6–11.
 - **UG can change its player at any time and owes TabSpot nothing.** → Isolate all UG interop behind
   one narrow module so breakage is localised and diagnosable. Accepted as an inherent cost of
-  building on someone else's page.
+  building on someone else's page. Sharpened by decision 11: even a page that has not navigated can
+  change out from under TabSpot.
 - **A must-have depends on a third-party extension** (decision 2). → Mitigated by the fallback being
-  proven in years of real use, and by B/C remaining reachable. Raised with the Product Owner and
-  accepted.
-- **Seek precision under option A is unknown** (decision 6). → Measured during the spike, before it
-  can disappoint at rehearsal.
+  proven in years of real use, and confirmed live against the SDK model (task 1.7). Raised with the
+  Product Owner and accepted, both under option A and again under the SDK model.
 - **Tempo disagreement between tab and recording accumulates with distance into the song.** →
   Two-point calibration (decision 7); per-section corrections in reserve.
-- **`tabCapture` silences the tab until audio is reconnected.** → Not TabSpot's concern under option
-  A, since the pitch-shifting extension owns that path. It becomes TabSpot's problem if C is ever
-  adopted.
+- **`tabCapture` silences the tab until audio is reconnected.** → Still not TabSpot's concern — the
+  pitch-shifting extension owns that path, and now captures the UG tab rather than an
+  `open.spotify.com` tab. Becomes TabSpot's problem only if C is ever adopted.
+- **Neither the SDK nor UG volunteers every change TabSpot must react to.** → Poll UG for position
+  (decision 8), and do not rely on the SDK to volunteer its own — decision 8 mandates polling UG; for
+  the SDK it is a don't-trust, not a do-poll. Treat the SDK's first reported state as unreliable and
+  device activation as needing confirmation (decision 10).
 
 ## Migration Plan
 
@@ -180,10 +349,22 @@ Rollback is uninstalling the extension; UG and Spotify are untouched by its abse
 
 ## Open Questions
 
-1. Does UG Pro's player expose play/pause events, a current position, and a means of silencing its
-   synth? **Blocking — spike first.**
-2. Is elapsed time available from UG, or must the tempo map be computed from tab data? (Decision 7.)
-3. Which Spotify seek mechanism is available, and what precision does it achieve? (Decision 6.)
-4. Does the pitch-shifting extension coexist cleanly with TabSpot driving the same tab?
+1. ~~Does UG Pro's player expose play/pause events, a current position, and a means of silencing its
+   synth?~~ **Closed — yes to all three.** Block 1B: `onPlaybackStatusChanged` for play/pause
+   (decision 9), `onPlaybackPositionChanged`/`requestPlaybackSecond` for position (decision 7),
+   `setGeneralVolume` for muting, effect confirmed via `onGeneralAudioStateChanged`.
+   `spike/FINDINGS-1B.md`.
+2. ~~Is elapsed time available from UG, or must the tempo map be computed from tab data?~~ **Closed —
+   elapsed time is available, both push and a synchronous pull** (decision 7). The tempo-data fallback
+   (task 1.5) was never needed and is retired as moot, not investigated.
+3. ~~Which Spotify seek mechanism is available, and what precision does it achieve?~~ **Closed, but
+   moot in its original form, not answered as posed.** It asked about the Web API and `currentTime` on
+   `open.spotify.com`'s media element — both abandoned with model A (decision 2). The equivalent
+   question under the SDK model is answered by decision 6: `player.seek()`, measured p50 6.45 ms / max
+   10.7 ms latency, 0 ms accuracy on 29/30 seeks, with the provenance caveat recorded there.
+4. ~~Does the pitch-shifting extension coexist cleanly with TabSpot driving the same tab?~~ **Closed —
+   yes, confirmed live (task 1.7).** The extension's Tab Capture mode shifted the SDK's audio playing
+   inside the UG page; the Product Owner confirmed timing held with no audible drift.
 5. Confirm the assumption carried from discovery: TabSpot owns the recording's key; transposing the
-   tab itself remains UG's own feature, set independently by the user.
+   tab itself remains UG's own feature, set independently by the user. **Still open — not addressed by
+   group 1.**
