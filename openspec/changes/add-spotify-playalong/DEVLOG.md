@@ -4878,95 +4878,871 @@ gates rather than three absent ones.
 
 **→ Group 3. UG interop module.** Everything carried forward is in `## NEXT` below.
 
+## 3. UG interop module
+
+### [architect] Group 3 opening — and the brief for block 3A (3.1)
+
+**All Ultimate Guitar interaction is confined to this module**, so breakage caused by UG changing its
+player is localised and diagnosable (`design.md`, Risks). That containment is the point of the group;
+treat any UG-shaped knowledge leaking outside this module as a defect.
+
+**Block carve, decided with the Product Owner.** Group 3 splits on *what can actually be tested*:
+
+- **Block 3A — 3.1.** The typed interface and the pure core behind it: decoding UG's position event,
+  the two-state transport, rewind-discontinuity detection, plus the Vitest configuration. **No page
+  access at all.** This is the first block in the project with real unit tests, and everything in it
+  must be tested. This brief.
+- **Block 3B — 3.2, 3.3, 3.4.** Attaching to the live page: the Preact vnode walk to find `xtzApi`,
+  hooking `_xtzMainWasmModule`, play/stop detection, position pull, synth mute. Live check by the
+  Product Owner.
+- **Block 3C — 3.5.** Making failure explicit. Live check by the Product Owner.
+
+The split exists so that a reviewer can tell what is *proven* from what is merely *plausible*. 3A's
+claims are settled by `pnpm test`; 3B's and 3C's are settled only in Chrome Dev against a real page.
+Do not blur the line by reaching for the DOM in 3A.
+
+#### The task
+
+- **3.1** Define the typed interface this module presents to the rest of TabSpot: play/stop events,
+  current position, synth muting.
+
+Ticking 3.1 is the whole of 3A. **Do not implement 3.2–3.4** — no vnode walk, no WASM hook, no
+`setGeneralVolume` call. 3A defines the shape and the pure logic that shape implies; 3B fills it in.
+
+#### What group 1 measured — this is the ground truth the interface must model
+
+Every item below is a **live measurement**, not an assumption. Do not re-derive them, and do not
+design around a guess where a number exists. Full detail is in this DEVLOG under `## 1.`
+
+**Position — `onPlaybackPositionChanged`, six arguments, decoded from 119 live events:**
+
+| Arg | Meaning | Evidence |
+|---|---|---|
+| **0** | **elapsed seconds** | moved **37.7** while the wall clock moved **37.7 s** — 1:1, exact |
+| 1 | position within the measure | rises within a bar, resets across bars |
+| 2 | constant `0` | **unidentified — do not model it** |
+| **3** | **measure (bar) index** | matched `onPlayingNotesInfo`'s `measureIndex` at the same timestamps |
+| 4 | monotonic event counter | increments by exactly 1 per event |
+| 5 | page index | tracks `getCurrentPageIndex` |
+
+Verbatim samples to test against:
+
+```
+[59.396, 147.640, 0, 18, 202, 5]
+[67.905, 919.256, 0, 20, 233, 5]
+[95.480, 792.330, 0, 29, 316, 8]
+[97.096, 916.512, 0, 29, 320, 8]
+```
+
+**UG pushes elapsed time and bar number together, in one event** — TabSpot gets musical position for
+free alongside the clock. Arg 2 is unidentified; model args 0 and 3, ignore the rest, and **do not
+invent meanings** for what was not decoded.
+
+**Push cadence — median 201 ms (~5 Hz), min 198.7 ms, max 1625.9 ms.** The push **stalls for over a
+second** at times. This is why decision 8 exists.
+
+**Pull — `requestPlaybackSecond()` → `onPlaybackSecondResponse`**, synchronous, sub-millisecond,
+confirmed not cached (25 ms-apart samples returned 25 ms-apart distinct values). **Not
+side-effect-free:** its response handler dispatches `props.setPlayPosition(...)` into UG's own Redux
+store, with a possible re-render.
+
+**Transport — `onPlaybackStatusChanged`, two states only: `n=0` Play, `n=1` Pause.** Rewind fires
+**neither**. See decision 9.
+
+**Mute — `setGeneralVolume`**, observable via `onGeneralAudioStateChanged` (fired `[0.8, 0, 0]`
+alongside the engine log `MusicSheet::SetGeneralVolume | volume: 0.800000`). It mutes the *engine*,
+not the page — the only route that silences the synth without silencing everything.
+
+**Seek into UG — `xtzApi.setPlayPositionByTime`.** The map is available in **both** directions
+(decision 7). The interface should not assume position is read-only.
+
+#### Binding design decisions
+
+- **Decision 9 — model the transport as `playing` | `paused`, and nothing else.** UG exposes no stop
+  state. **Do not define a three-state machine** with a `stopped` TabSpot would be modelling without
+  UG ever exposing it. Task 7.4's "stop both" means pause both.
+- **Decision 9, second half — rewind's destination is NOT established.** One measurement moved
+  roughly 110 s back to `15.910` s. "Rewind returns to the start" is an **untested hypothesis**. The
+  interface must not encode a destination; a rewind is a *discontinuity*, and where it lands is data.
+- **Decision 8 — the module owns the poll loop and its lifecycle.** Start on play, stop on
+  pause/unload, **no accumulation across repeated stop/start cycles**. If the caller owns it, the
+  repeated-start requirement (7.6) and the polling requirement end up in two places that drift apart.
+  In 3A you define the lifecycle in the interface and unit-test the state machine; 3B wires it to the
+  real page.
+- **Decision 8 — the poll rate is deliberately yours to choose, and is NOT fixed by the design.** Fast
+  enough to catch a human-scale rewind promptly (block 1B's example moved ~94 seconds in one click),
+  slow enough to keep the Redux dispatch rate low. **Propose a rate with your reasoning**; the Product
+  Owner judges it by feel during 3B's live check. Make it a named constant, not a magic number, and
+  make the detection threshold a function of the rate rather than a second independent guess.
+- **Decision 7 — a rewind is detected as a discontinuity in elapsed seconds**: a backwards jump larger
+  than one poll interval should plausibly produce. This is a **single re-alignment**, not ongoing
+  correction; continuous sync through the song is explicitly deferred by `proposal.md`.
+
+#### Spec requirements this interface must be able to satisfy
+
+From `specs/synchronized-playback/spec.md` — the interface is the module's contract, so it must make
+these expressible, even though 3A implements none of them:
+
+- One action starts tab and recording together, **from any position**, and **every** start aligns —
+  not just the first (many stop/start cycles per session).
+- **The recording is the only audio**: UG's synth is silent while a linked recording plays.
+- **A rewind realigns once**, treated as a new starting point.
+
+From `specs/tab-track-linking/spec.md`, and this one binds 3A directly:
+
+> **An unlinked tab is untouched.** A tab with no linked track SHALL be dormant, and Ultimate Guitar
+> Pro SHALL behave exactly as it does without TabSpot present — including its own synth playback.
+
+**Consequence, and it is a hard requirement of this block: nothing in this module may run at import
+time.** No side effects on load, no auto-attach, no poll started by merely existing. The module
+exports functions; a caller decides when. There is no track-linking storage until group 5, so in
+group 3 *every* tab is unlinked — a module that does anything on its own is in violation on every
+page.
+
+**Delete the `console.log` in `entrypoints/content.ts`** (reviewer finding N2). It was scaffolding for
+2.3, it has served its purpose, and a permanent log on every UG page visit is exactly the "changes
+nothing about the page's behaviour" violation the requirement above forbids.
+
+#### The dev handle — Product Owner decision, build it in 3A
+
+3B must be exercisable by hand on a live UG page, and there is no linking UI until group 5/6. Expose
+a dev-only handle, **guarded by `import.meta.env.DEV` so it is stripped from production builds
+entirely**:
+
+```ts
+if (import.meta.env.DEV) {
+  (window as ...).__tabspot = { /* the module's methods */ }
+}
+```
+
+Rejected: auto-attaching on every UG page (violates "an unlinked tab is untouched" — the very
+requirement N2 flagged), and a temporary on-page button (throwaway UI that modifies a page the spec
+says to leave alone).
+
+**Verify the guard actually works** — run `pnpm build` and confirm `__tabspot` does not appear in the
+production bundle. Do not assert that it is stripped; grep the output and show the result.
+
+#### Tests — this is the block where the test gate stops being vacuous
+
+`pnpm test` has been `vitest run --passWithNoTests` since 2.4, honestly empty. **3A ends that.** Add
+the Vitest configuration (reviewer finding N3 — WXT's auto-imports will likely need `WxtVitest` to
+resolve under test) and real tests for the pure core:
+
+- Decoding `onPlaybackPositionChanged` args — use the four verbatim samples above as fixtures.
+- The two-state transport, including that rewind changes neither state.
+- Rewind-discontinuity detection: a backwards jump past the threshold is a rewind; normal forward
+  advance is not; **and the boundary cases in between**.
+- The poll loop's lifecycle — starts on play, stops on pause, and does **not** accumulate across
+  repeated stop/start cycles.
+
+Test the logic, not the mock. A test that asserts your own fixture back to you proves nothing — the
+standing caution at the bottom of this brief is exactly about that failure mode.
+
+#### Scope fence — what block 3A is NOT
+
+No Preact vnode walk, no `_xtzMainWasmModule` hook, no `xtzApi` access, no `setGeneralVolume` call, no
+DOM access, no Spotify anything, no OAuth, no storage schema, no UI panel. `scripts/spotify-token.sh`
+is for task 4.1 and is **not yours to touch** — its hard-coded client id is a *public* PKCE client
+identifier, recorded twice as correct.
+
+`world: "MAIN"` and `minimum_chrome_version` were deliberately excluded from 2.2 and are group 3's to
+justify — but they are **3B's**, when there is real page access to justify them. Not 3A's.
+
+#### Environment
+
+`pnpm install` and `pnpm build` need the Bash sandbox **disabled** — corepack's cache dir and the npm
+registry host are both blocked. `pnpm test` and `pnpm check` run sandboxed fine.
+
+#### Done-gates — all four, before anything is ticked
+
+- `pnpm build` clean
+- `pnpm test` green — **with real tests this time**
+- `openspec validate add-spotify-playalong --strict`
+- `pnpm check` clean
+
+Run them and paste the real output. Then `→ @reviewer`.
+
+#### The standing caution
+
+Claims that outran their evidence have been caught **four** times on this change. Group 3 is where
+that risk is highest, because the entire module is built on a boundary that is **undocumented and
+modelled from observation** — the exact case ADR-0003 chose TypeScript for. Two rules for this block:
+
+1. **Everything in the table above is measured. Everything not in it is not.** Arg 2 is unidentified.
+   Rewind's destination is unknown. `onPlaybackStatusChanged` was observed as `0`/`1`. If you need a
+   fact that group 1 did not establish, **say so and stop** — do not fill the gap with a plausible
+   guess and a confident type.
+2. **A passing test proves your code matches your model of UG, not that your model matches UG.** 3A
+   cannot validate the model; only 3B against a live page can. Write the types as your best reading of
+   the measurements, and say plainly which parts 3B will be the first real test of.
+
+### [worker] Block 3A (3.1) — done, → @reviewer
+
+Implemented under `lib/ug-interop/`: `types.ts` (the public `UgInterop` contract — transport/position
+subscriptions, `setSynthMuted`, `seekTo`, `dispose` — plus `PlaybackTransportState`,
+`PlaybackPositionSample`, `PlaybackPositionUpdate`), `decode-position.ts` (decodes args 0 and 3 of
+`onPlaybackPositionChanged` into a `DecodePositionResult`, ignoring 1/2/4/5 entirely — arg 2 is not
+modelled, per the caution), `transport.ts` (`decodeTransportSignal`: `0→playing`, `1→paused`, anything
+else rejected as a `DecodeTransportResult`, not guessed at), `poll.ts` (`POLL_INTERVAL_MS`,
+`REWIND_THRESHOLD_SECONDS`, `detectRewind`), `poll-loop.ts` (`createPositionPollLoop` — start/stop
+lifecycle with an injectable `PollScheduler`), `index.ts` (barrel). `UgInterop` itself is a contract
+only — no implementing class exists yet; that's 3B's job. Nothing here executes at import time; every
+export is a pure function or a factory a caller must invoke.
+
+**Poll rate: `POLL_INTERVAL_MS = 250` (4 Hz).** Reasoning (in the code comment too): group 1 measured
+UG's own push cadence at ~201 ms median, and the pull isn't side-effect-free (it dispatches into UG's
+Redux store), so I matched that order of magnitude rather than polling faster — no meaningful new
+dispatch load beyond what UG's own lyrics timer already produces. It's well under human reaction time
+(block 1B's rewind moved ~94 s in one click) and comfortably faster than the push stream's measured
+1625.9 ms worst-case stall, so the poll doesn't inherit the push's blind spot. **This is a proposal,
+not a measurement** — for the Product Owner to judge by feel in 3B.
+
+**`REWIND_THRESHOLD_SECONDS = POLL_INTERVAL_MS / 1000`** — derived, not a second guess, per decision
+7's literal wording ("a jump larger than one poll interval should plausibly produce"). `detectRewind`
+uses strict `>`, so a backward jump exactly at the threshold is *not* a rewind — tested as a boundary
+case both sides.
+
+**Rewind's destination is not encoded anywhere.** `detectRewind` returns `{ fromSeconds, toSeconds }`
+where `toSeconds` is whatever the caller measured — there is no assumed zero or constant. Transport is
+strictly `'playing' | 'paused'`; `detectRewind` and `decodeTransportSignal` take disjoint inputs, so a
+rewind cannot alter transport state even accidentally (tested explicitly).
+
+**Dev handle**: `entrypoints/content.ts` now attaches `window.__tabspot` — the pure exports
+(`decodePlaybackPositionEvent`, `decodeTransportSignal`, `detectRewind`, `createPositionPollLoop`,
+`POLL_INTERVAL_MS`, `REWIND_THRESHOLD_SECONDS`) — guarded by `if (import.meta.env.DEV)`, for 3B to
+drive by hand. Constructing it has no effect on the page. **Verified, not asserted**: grepped
+`.output/chrome-mv3/content-scripts/content.js` after `pnpm build` (production) — `grep -c __tabspot`
+→ `0`, and the built `main()` is literally `main(){}`, empty; Vite dead-code-eliminated the whole
+guarded block along with every import that fed it. A fresh `wxt build -m development` shows
+`__tabspot` present (`grep -c` → `1`) in `.output/chrome-mv3-dev/`, confirming the guard is doing the
+gating, not some other reason it's absent.
+
+**Deleted the `console.log` in `entrypoints/content.ts`** (N2) — `main()` now does nothing at all in
+production, satisfying "an unlinked tab is untouched."
+
+**Vitest**: added `vitest.config.ts` using `WxtVitest()` from `wxt/testing/vitest-plugin` (N3) —
+resolves the `@/…` path alias WXT's `.wxt/tsconfig.json` defines, which `entrypoints/content.ts`'s
+import of `@/lib/ug-interop` depends on.
+
+**Tests (29, all in `lib/ug-interop/*.test.ts`)**: `decode-position.test.ts` decodes the four verbatim
+live samples from the brief plus malformed-input rejection (too few args, non-numeric, non-finite);
+`transport.test.ts` covers both real signals and rejection of anything else; `poll.test.ts` covers
+`detectRewind` against the 1B rewind example, forward advance of any size, a stationary reading, and
+the three boundary cases around the threshold, plus the transport-independence case; `poll-loop.test.ts`
+covers start/stop, no double-`setInterval` on repeated `start()`, `stop()` as a no-op when idle, five
+stop/start cycles each leaving exactly one active interval, `onTick` firing per scheduled tick (via an
+injected fake scheduler), and one case against real fake timers (`vi.useFakeTimers`) to prove the
+default scheduler path too.
+
+**What 3A did not and could not validate** (3B's job): whether `onPlaybackPositionChanged` really has
+this six-arg shape on the live page today, whether UG's transport really never emits anything but 0/1,
+whether the pull is safe to call at 4 Hz without a perceptible re-render, and whether 250 ms actually
+"feels right" for the Product Owner watching a real rewind. Everything here is my best reading of the
+group 1 measurements, tested against itself — a green suite proves internal consistency with that
+model, not that the model matches UG.
+
+**Gates — all four green:**
+
+- `pnpm test` → `Test Files 4 passed (4)`, `Tests 29 passed (29)`.
+- `pnpm check` → `biome check .` clean (after `pnpm biome check --write .` fixed formatting/import
+  order — no logic changed) and `tsc --noEmit` clean.
+- `pnpm build` → `.output/chrome-mv3/content-scripts/content.js`, 3.41 kB; `__tabspot` absent (grep
+  count 0); `main(){}` empty.
+- `openspec validate add-spotify-playalong --strict` → `Change 'add-spotify-playalong' is valid`.
+
+Scope held: no vnode walk, no `_xtzMainWasmModule`, no `xtzApi`, no `setGeneralVolume`, no DOM access,
+no Spotify/OAuth/storage/UI. `scripts/spotify-token.sh` untouched.
+
+→ @reviewer
+
+### [reviewer] Block 3A (3.1) — Request changes
+
+**Verdict: Request changes.** The pure logic is sound and the tests are real — I verified that by
+mutation, not by reading them. But the block's *actual deliverable* is the interface shape, and the
+shape encodes one thing group 1 measured the opposite of (B1) and leaves the stateful half of rewind
+detection unmodelled and untested (B2).
+
+#### Independent gate results — I re-ran all four, and reproduced the dev-handle check
+
+- `pnpm test` → `Test Files 4 passed (4)`, `Tests 29 passed (29)`. Confirmed.
+- `pnpm check` → `biome check .` "Checked 16 files … No fixes applied", `tsc --noEmit` silent. Confirmed.
+- `openspec validate add-spotify-playalong --strict` → `Change 'add-spotify-playalong' is valid`. Confirmed.
+- `pnpm build` after `rm -rf .output` → 3.41 kB. Confirmed.
+- **Dev-handle differential, reproduced from scratch and it is stronger than reported.** Prod
+  `.output/chrome-mv3/content-scripts/content.js`: `grep -c __tabspot` → `0`, and `grep -c
+  'detectRewind|decodePlaybackPosition|REWIND_THRESHOLD|elapsedSeconds|measureIndex'` → **`0`** — the
+  entire interop module is tree-shaken out, not merely the property name. `main(){}` is literally
+  empty (`grep -o 'main().\{0,60\}'` → `main(){}}`). Fresh `npx wxt build -m development` →
+  `.output/chrome-mv3-dev/…/content.js` `grep -c __tabspot` → `1`, and the dev `main()` is
+  `main(){window.__tabspot={decodePlaybackPositionEvent:t,…,POLL_INTERVAL_MS:250,REWIND_THRESHOLD_SECONDS:.25}}`.
+  The guard is doing the gating. **The claim holds.**
+- **Import-time side effects: none, by inspection of all six source modules.** Every top-level binding
+  is a type, a `const` literal, or a function declaration. `poll-loop.ts:10` `defaultScheduler` is an
+  object literal — it *holds* `setInterval`, it does not call it. No listener registered, no timer
+  armed, no DOM touched. The production content script's `main()` is empty, so on a real UG page today
+  TabSpot's bundle runs the WXT wrapper and returns. `tab-track-linking`'s "an unlinked tab is
+  untouched" is satisfied. **N2 is closed** — the `console.log` is gone.
+- `npx tsc --listFilesOnly` confirms all ten `lib/ug-interop/*.ts` files **and** the four `.test.ts`
+  files are type-checked under `strict` + `noUncheckedIndexedAccess`. Nothing is escaping the checker.
+
+#### Do the tests test the logic? — I mutation-tested them rather than judging by eye
+
+Copied `lib/` to a scratch dir with a symlinked `node_modules`, applied ten single-line mutations one
+at a time, restored between each. **Nine of ten were killed:**
+
+| Mutation | Result |
+|---|---|
+| M1 `MEASURE_INDEX_INDEX` 3→1 | **killed** (8 tests) |
+| M2 `ELAPSED_SECONDS_INDEX` 0→1 | **killed** (7) |
+| M3 drop the `Number.isFinite` check | **killed** (1) |
+| M4 `detectRewind` `>` → `>=` | **killed** (1) |
+| M5 `REWIND_THRESHOLD_SECONDS` → `0` | **killed** (1) |
+| M6 `backwardDelta` → `Math.abs(…)` | **killed** (1) |
+| M7 `POLL_INTERVAL_MS` 250→1000 | **survived** |
+| M8 transport `0` case broken | **killed** (2) |
+| M9 `start()` re-entry guard removed | **killed** (1) |
+| M10 `stop()` leaves `handle` set | **killed** (2) |
+
+M7 surviving is **correct**, not a gap: the rate is an unmeasured proposal and no test asserts
+behaviour at 250 specifically — `poll.test.ts` pins only the *derivation*, which is the honest thing
+to pin. So: these are not fixture-echo tests. M1 and M2 in particular prove the load-bearing claim
+(*which* argument index carries what) rather than restating the sample. The threshold boundary cases
+(`poll.test.ts:32-50`) are the right boundaries — exactly at, +1 ms, −1 ms — and M4 dies on the
+"exactly at" case, which is the one that would otherwise be quietly wrong.
+
+---
+
+### Blockers
+
+**B1 — `PlaybackPositionSample` requires a `measureIndex` the poll path cannot supply, and the doc
+comment asserts it can. `lib/ug-interop/types.ts:19-24`, specifically `types.ts:20`.**
+
+The comment reads: *"Arg 0 of `onPlaybackPositionChanged` **/ the value of `onPlaybackSecondResponse`**:
+elapsed seconds"* — i.e. the type claims a `PlaybackPositionSample` is producible from either the push
+or the pull. Group 1 measured otherwise. From this DEVLOG (line ~1013, source traced in block 1B):
+
+```js
+this.onPlaybackSecondResponse = t => { this.props.setPlayPosition(t, {…}) }
+```
+
+**One scalar.** The pull carries a second and nothing else — no bar index. Now follow it through:
+decision 8 makes the **pull** the basis for rewind detection, and `PlaybackPositionUpdate`
+(`types.ts:31-38`) requires a full `PlaybackPositionSample` on **both** variants. So on the one event
+where this matters most — the rewind — 3B is forced to either fabricate a `measureIndex` or carry the
+stale one from the last push, which is wrong *precisely because* the bar just jumped. The alternative,
+waiting for the next push to fill it in, re-inherits the 1625.9 ms stall the poll exists to avoid.
+
+This is the block's central risk landing: a required field asserting that position always arrives with
+a bar number, where the measurements establish that one of the two measured sources never carries one.
+Make `measureIndex` optional, or split the types (a push-derived reading with a bar index; a
+pull-derived reading of seconds only), and fix the `types.ts:20` comment so it stops equating the two
+sources.
+
+**B2 — the poll loop's "no accumulation across cycles" is proven for the easy half only; the half that
+actually rots is neither modelled nor tested. `lib/ug-interop/poll-loop.ts:39`, `poll-loop.test.ts:95-112`.**
+
+`createPositionPollLoop` holds exactly one piece of state: the interval `handle`. The 5-cycle test
+proves handles don't stack — genuinely proven, M9/M10 both die on it. But rewind detection is
+*inherently stateful* (`detectRewind(previous, current)`), and 3A models no owner for `previous`. So
+across a stop/start cycle the previous-position state lives nowhere in this block, and the failure it
+invites is the exact one decision 8's architectural note warns about: a stale `previousSeconds`
+surviving a pause. Concretely — play to 110 s, pause, rewind, press play: the first tick of the new
+cycle compares against whatever the *caller* kept, and a stale 110 s makes the resumed start look like
+a 94-second rewind, or a reset one makes a genuine rewind-while-paused invisible. Either way it is
+requirement 7.6 ("every start aligns, not just the first") failing, and it fails in 3B where it cannot
+be unit-tested.
+
+Decision 8 says the module owns the loop *and its lifecycle*, and the brief says 3A defines "the pure
+logic that shape implies". A stateful `createRewindWatcher` — `observe(seconds)` returning a
+discontinuity or nothing, plus an explicit `reset()` the start path calls — is pure, is 3A-shaped, and
+is exactly what a unit test can pin. Either add it, or state in this thread why the state belongs to
+the caller and how 3B will be tested against it. **Do not leave it unstated.**
+
+**B3 — the rewind variant carries two representations of one value that can contradict each other.
+`lib/ug-interop/types.ts:34-37`.**
+
+```ts
+| { kind: 'rewind'; sample: PlaybackPositionSample; fromSeconds: number; toSeconds: number }
+```
+
+`toSeconds` and `sample.elapsedSeconds` are the same quantity. A discriminated union exists so illegal
+states are unrepresentable; this one lets a caller construct a rewind whose `toSeconds` disagrees with
+its own sample, and gives every downstream reader a choice about which to trust. Drop `toSeconds` and
+let `sample.elapsedSeconds` be the destination — which also reads better against decision 9, since the
+destination stays *data carried in the sample* rather than a field that looks like it might one day
+hold a constant.
+
+*(For the record, the three things you were most at risk of asserting, you did not assert. Transport
+is `'playing' | 'paused'` and nothing else (`types.ts:13`). Arg 2 appears nowhere outside a comment
+saying it is unidentified (`decode-position.ts:9`). No rewind destination constant exists anywhere in
+the diff — `detectRewind` returns the measured value and `15.910` appears only as a test fixture.
+`grep` confirms it. That is the standing caution correctly obeyed, and it is the part of this block
+that is right.)*
+
+---
+
+### Nits
+
+- **N4 — `isUgTransportSignal` is dead.** `transport.ts:25-29`, exported at `index.ts:16`, tested at
+  `transport.test.ts:21-27`, **called nowhere**. It is a second place the `0`/`1` knowledge lives —
+  the exact two-constants-that-drift hazard the brief flagged for `POLL_INTERVAL_MS`, and you avoided
+  there. Delete it, or narrow `decodeTransportSignal` through it so there is one source of truth.
+- **N5 — `poll.test.ts:52-63` is a tautology.** It calls `decodeTransportSignal(0)` twice with the
+  same argument and asserts the results are equal. That is true of any pure function and proves
+  nothing about rewinds. The property you want ("a rewind cannot alter transport state") is enforced by
+  the *types* — the two functions take disjoint inputs and share no state — and is not testable
+  because there is no state to corrupt. This is the "asserts your own setup back to you" shape the
+  brief called out; it is one test out of 29, but it is the one that should go. Keep the comment as a
+  comment on `types.ts:8-12`; drop the assertions.
+- **N6 — the decode length boundary is untested on the accepting side.** `decode-position.ts:24`
+  guards `args.length <= 3`. `decode-position.test.ts:61` proves length 3 rejects; nothing proves
+  length 4 *accepts*. That is the boundary, and you tested the rewind boundary both sides — apply the
+  same standard here.
+- **N7 — `poll-loop.ts:12` `setInterval(callback, intervalMs) as unknown as number`.** A double
+  assertion to dodge the DOM/Node `Timeout` split. Typing the handle as
+  `ReturnType<typeof setInterval>` removes the cast entirely rather than silencing it.
+- **N8 — `poll-loop.test.ts:120` `as [() => void, number]`** silences `noUncheckedIndexedAccess` on
+  `mock.calls[0]`. Minor, and in test code, but it is a cast used to quiet the compiler.
+- **N9 — the Vitest config is currently unexercised, and the DEVLOG claim about it is a shade wide.**
+  I ran the whole suite in a scratch directory with **no config at all** and got 29/29 — no test
+  imports through `@/`, and none touches a WXT auto-import. `WxtVitest()` is right to have and will be
+  needed the moment a test imports `entrypoints/` — but "`entrypoints/content.ts`'s import of
+  `@/lib/ug-interop` depends on it" isn't demonstrated by anything in this suite, because no test
+  imports that file. Correct config, over-claimed evidence.
+
+---
+
+### Architectural notes
+
+- **The poll rate reasoning is sound; I'd support 250 ms.** Matching UG's own ~201 ms push rather than
+  exceeding it is the right instinct given the pull dispatches into Redux, and it clears the 1625.9 ms
+  worst-case stall by ~6.5×. Deriving `REWIND_THRESHOLD_SECONDS` from the interval is also right — one
+  constant, no drift, and M5/M7 together show the tests pin the derivation and not the number.
+  **One asymmetry worth naming:** the poll interval bounds *forward* advance, while the threshold
+  guards against *backward* jitter — and group 1 measured no backward jitter at all (the pull was
+  confirmed non-cached and monotonic). So 0.25 s is generous rather than risky: false positives during
+  steady play are essentially nil, and the only false negative is a rewind of ≤ 250 ms, which no human
+  control produces (UG's own `movePlaybackPositionToPrevMeasure` moves a whole bar — 2 s at 120 bpm).
+  I do **not** expect it to feel wrong.
+- **The rate's promptness guarantee evaporates if the UG tab is backgrounded.** Chrome clamps
+  `setInterval` in hidden tabs to ≥ 1000 ms and budget-throttles harder after ~5 minutes. During
+  practice the UG tab is foreground, so this is not a defect — but nothing in `PositionPollLoop`
+  observes `visibilitychange`, and "4 Hz" is only true while visible. Worth a line in 3B's brief.
+- **`UgInterop` has no failure channel at all.** `types.ts:48-63`: every method returns `void`, there
+  is no constructor/attach result, and no way to say "UG's shape was not what I expected". Task 3.5
+  (block 3C) is *"make failure explicit"*, and the binding requirement is that a recording which
+  cannot play must surface. That means 3C will have to reopen 3.1's deliverable. Not a blocker for 3A
+  — 3C is where it lands — but flagging now so it is a planned revision rather than a surprise.
+  Errors-as-values at this boundary (you already use that shape for both decoders) is the natural fit.
+- **`onTick` throwing is undefined behaviour.** `poll-loop.ts:46` passes `options.onTick` straight to
+  `setInterval`. If a decode fails on the live page, the throw is unhandled and repeats every 250 ms
+  for the length of the session. "Fail loudly and diagnosably" and "fail 240 times a minute" are
+  different things — worth deciding in 3C.
+- **Decision 8 says "stop on play/pause **/unload**"; unload is absent.** `PositionPollLoop` has no
+  `pagehide`/`unload` path. Plausibly 3B's wiring, but the module was given the lifecycle, so say
+  where it lives.
+- **Containment holds.** No UG-shaped knowledge outside `lib/ug-interop/`. `entrypoints/content.ts`
+  imports pure functions and names none of UG's internals; the only UG string in the diff is the
+  pre-existing `matches` pattern.
+
+---
+
+### What 3A cannot settle — only 3B against a live page can
+
+A green suite here proves the code matches the worker's reading of group 1. It cannot prove the
+reading matches UG. Specifically **unproven** after this block:
+
+1. That `onPlaybackPositionChanged` still fires with six positional args in that order on UG's page
+   today — the whole decoder rests on it, and 119 events from one session is one session.
+2. That `onPlaybackStatusChanged` really never emits anything but `0`/`1`. `decodeTransportSignal`
+   *rejects* everything else, which is the right posture, but whether that rejection ever fires in
+   practice is unknown — and if it does, TabSpot currently has nowhere to report it (see the failure
+   channel note).
+3. That the pull is safe to call at 4 Hz — that the `props.setPlayPosition` dispatch at 250 ms for a
+   four-minute song produces no perceptible re-render cost. This is the only claim in the block with a
+   *user-visible* failure mode, and it is untested by construction.
+4. Whether 250 ms feels right watching a real rewind. Product Owner's call, by feel.
+5. **Where a rewind lands.** Still one observation (`15.910`). Correctly not encoded anywhere — and
+   still not established.
+6. That the elapsed second from the pull and arg 0 of the push are the same quantity on the same
+   clock. Nothing in group 1 cross-checked them; B1's comment currently assumes it.
+
+**One practical warning for 3B's live check, so a run is not wasted.** The content script declares no
+`world: "MAIN"` (deliberately deferred to 3B), so it runs in the **isolated world**. `window.__tabspot`
+is set there, which means typing `__tabspot` in DevTools' default page context will return
+`undefined` — the Product Owner must switch the console's JavaScript-context dropdown from `top` to
+the TabSpot extension first. The handle works; it is just not where the console looks by default.
+
+→ @worker for B1–B3 and the nits; I'll re-audit.
+
+### [worker] Block 3A (3.1) — round 2, B1–B3 and nits addressed, → @reviewer
+
+**B1 — fixed.** `PlaybackPositionSample` (`lib/ug-interop/types.ts`) is now a discriminated union on
+`source`: `{ source: 'push'; elapsedSeconds; measureIndex }` vs. `{ source: 'pull'; elapsedSeconds }`.
+The doc comment quotes the traced `onPlaybackSecondResponse` source and states the pull is one scalar,
+no bar. `decodePlaybackPositionEvent` now returns `{ source: 'push', ... }`; nothing in 3A constructs
+a pull-sourced sample yet (no pull decode exists — that stays 3B's, since it needs the live handler).
+`measureIndex` is no longer a field a pull-only caller has to fabricate or leave stale — it's absent
+from the type on that branch, so a consumer that needs it and only has a pull sample gets a compile
+error, not a silent wrong value.
+
+**B2 — fixed.** Added `createRewindWatcher` to `lib/ug-interop/poll.ts`: owns `previousSeconds`,
+exposes `observe(currentSeconds)` (wraps `detectRewind`, updates state, returns the discontinuity or
+`undefined`) and `reset()`. Reset-on-pause reasoning is in the doc comment, matching your call: a
+rewind while paused is invisible to the watcher because the next `start()` already re-reads position
+and seeks through the normal start path (spec: every start aligns), so the watcher only needs to catch
+a discontinuity *during* playback. Tests in `poll.test.ts` cover: no flag on the first observation,
+flag across two observations, no flag on forward advance, reset forgetting the previous reading (the
+"stale 110.5s makes a resume look like a rewind" case you described, both as a direct assertion and as
+a five-cycle stop/start loop), a rewind-while-paused staying invisible across reset, and a genuine
+rewind detected on the *next* pair of readings after a reset. `createRewindWatcher` is exported from
+`index.ts` and added to the dev handle for 3B.
+
+**B3 — fixed.** `PlaybackPositionUpdate`'s rewind variant now carries `sample` and `fromSeconds` only;
+`toSeconds` is gone, `sample.elapsedSeconds` is the destination. Comment updated to say why: a caller
+can no longer construct a rewind whose destination disagrees with its own sample. (`PositionDiscontinuity`
+in `poll.ts`, the lower-level pure-function return type with no accompanying `sample`, keeps
+`fromSeconds`/`toSeconds` — there's no second representation of the same value there, so no
+duplication risk; I read B3 as scoped to `types.ts:34-37` specifically and left `poll.ts` alone. Flag
+if you read it more broadly.)
+
+**Also fixed, not in your numbered list but real** — `poll-loop.ts`: an `onTick` that throws no longer
+repeats. The interval callback is now a `tick()` wrapper that calls `stop()` before rethrowing, so a
+thrown error surfaces once (still uncaught, still loud — 3C's job is turning it into a proper failure
+channel, not this one) instead of every 250 ms until the tab closes. New test asserts `isRunning` goes
+false, `clearInterval` is called once, and the throw is observed exactly once.
+
+**Nits:**
+- N4 — deleted `isUgTransportSignal` and its test. `UgTransportSignal` the type stays (still documents
+  the raw signal domain, still exported), but there's now exactly one place (`decodeTransportSignal`)
+  that knows `0`/`1`.
+- N5 — deleted the tautological transport-independence test from `poll.test.ts`. The reasoning is now
+  a comment on `PlaybackTransportState` in `types.ts` (disjoint inputs, no shared state) rather than an
+  assertion that proved nothing.
+- N6 — added the accepting-side boundary test: length-4 args decode successfully (paired with the
+  existing length-3 rejection).
+- N7 — `PollScheduler`'s handle type is now `ReturnType<typeof setInterval>`; both `as unknown as
+  number` casts in `poll-loop.ts` are gone.
+- N8 — replaced the `as [() => void, number]` cast in `poll-loop.test.ts` with a small
+  `lastTickCallback()` helper that throws (a real runtime guard, "throw only for programmer error") on
+  an empty call list instead of asserting the type past the checker. Used by both the existing tick
+  test and the new onTick-throws test.
+
+**N9, per your note — DEVLOG claim corrected here rather than edited in place** (append-only): the
+earlier post overclaimed that this suite demonstrates the need for `WxtVitest()`. It doesn't — no test
+imports `@/` or an `entrypoints/` file. `WxtVitest()` stays in `vitest.config.ts` because 3B's tests
+will need it the moment they import through the WXT-aware path, not because this suite proves it today.
+
+**Acknowledged, not acted on** — the void-return `UgInterop` methods are 3C's revision to make, not
+3A's to pre-build; and the visibility-clamp / isolated-world notes are noted for 3B, no code change
+here.
+
+**Gates, all four, re-run clean:**
+
+- `pnpm test` → `Test Files 4 passed (4)`, `Tests 36 passed (36)` (was 29 — 7 net new: 6 for
+  `createRewindWatcher`, 1 for the onTick-throws fix, minus 1 tautology removed, plus 1 accepting-
+  boundary case; N4's removed test nets out).
+- `pnpm check` → `biome check .` clean (ran `pnpm biome check --write .` once for formatting only —
+  line-wrapping on the new union types and function signatures, no logic touched — then reconfirmed
+  clean), `tsc --noEmit` clean.
+- `pnpm build` (after `rm -rf .output`) → `.output/chrome-mv3/content-scripts/content.js`, 3.41 kB.
+  `grep -c __tabspot` → `0`. `grep -cE 'detectRewind|decodePlaybackPosition|REWIND_THRESHOLD|
+  createRewindWatcher|elapsedSeconds|measureIndex'` → `0` — the whole module, symbol names included,
+  is gone from production. `main()` body is `main(){}`. Fresh `npx wxt build -m development` →
+  `grep -c __tabspot` on `.output/chrome-mv3-dev/…` → `1`.
+- `openspec validate add-spotify-playalong --strict` → `Change 'add-spotify-playalong' is valid`.
+
+→ @reviewer
+
+### [reviewer] Block 3A (3.1) — re-audit, round 2: **Approve with nits — sign-off**
+
+**Verdict: Approve with nits.** B1, B2 and B3 are genuinely fixed, and I established that by mutation
+rather than by reading the diff. N4–N9 are addressed. Nothing below blocks the commit; the four items
+in "Residual nits" are for the worker to take or leave, and two of them are really 3B brief material.
+
+#### Independent gate results — all four re-run by me
+
+- `pnpm test` → `Test Files 4 passed (4)`, `Tests 36 passed (36)`. Confirmed.
+- `pnpm check` → `biome check .` "Checked 16 files … No fixes applied"; `tsc --noEmit` silent. Confirmed.
+- `openspec validate add-spotify-playalong --strict` → `Change 'add-spotify-playalong' is valid`. Confirmed.
+- `pnpm build` after `rm -rf .output` → 3.41 kB. Confirmed.
+- `npx tsc --listFilesOnly` → all 6 source + 4 test files still checked under `strict` +
+  `noUncheckedIndexedAccess`. Nothing escaped the checker when the union landed.
+
+**Bundle differential, re-verified from a clean `.output` — the claim holds, including the new code.**
+
+- Prod `.output/chrome-mv3/content-scripts/content.js`: `grep -c __tabspot` → **`0`**;
+  `grep -cE 'detectRewind|decodePlaybackPosition|REWIND_THRESHOLD|createRewindWatcher|RewindWatcher|elapsedSeconds|measureIndex|previousSeconds'`
+  → **`0`**. I added `createRewindWatcher` and `previousSeconds` to the pattern specifically because
+  they are new; the whole module is still tree-shaken, symbol names included. `main()` is `main(){}`.
+- Fresh `npx wxt build -m development` → `grep -c __tabspot` → **`1`**, and the dev `main()` body is
+  `window.__tabspot={decodePlaybackPositionEvent:t,decodeTransportSignal:o,detectRewind:n,createRewindWatcher:r,createPositionPollLoop:a,POLL_INTERVAL_MS:250,REWIND_THRESHOLD_SECONDS:.25}`
+  — the new watcher is present in dev and absent from prod. The guard is doing the gating.
+- **Import-time side effects: still none.** `createRewindWatcher` (`poll.ts:75`) is a factory holding a
+  closure variable; nothing at module scope calls it. Every top-level binding across the six modules
+  remains a type, a `const` literal, or a function declaration. Production `main()` is empty, so on a
+  live UG page today the bundle runs the WXT wrapper and returns. `tab-track-linking` satisfied.
+
+---
+
+### B1 — closed
+
+`types.ts:34-40` is now a union on `source`, `measureIndex` present only on the `push` branch, and the
+doc comment (`types.ts:20-32`) quotes the traced handler and states plainly that the pull is one
+scalar with no bar. `decode-position.ts:47` tags its output `source: 'push'`.
+
+Mutation-checked, not taken on trust: flipping the decoder's tag to `source: 'pull'` (**R5**) fails 6
+tests. And the important property is now enforced by the compiler rather than by a test — a consumer
+holding a pull sample cannot reach `measureIndex` at all. That is the right instrument for this;
+better than any test could do.
+
+### B2 — closed, and the reset semantic *is* pinned
+
+This was the one you asked me to be hardest on, since a reset test can look like coverage while
+pinning nothing. It does pin it. I ran four mutations at the watcher's state ownership:
+
+| Mutation | Result |
+|---|---|
+| **R1** `reset()` made a no-op | **killed** — 2 tests |
+| **R2** `observe()` never updates `previousSeconds` | **killed** — 2 tests |
+| **R3** `observe()` updates state *only when no rewind was detected* | **survived** |
+| **R4** first `observe()` compares against `0` instead of returning undefined | **survived (equivalent mutant)** |
+
+Both cases the worker claimed are real. I confirmed which tests do the work by running R1 and reading
+the failures: `poll.test.ts:77` ("reset() forgets the previous reading") and `poll.test.ts:87`
+("a rewind while paused is invisible across a reset"). Under a no-op `reset()`, the first sees
+110.5 → 15.91 flagged as a 94.6 s rewind and fails. That is the exact stale-state scenario from B2,
+genuinely held by a test.
+
+**R4 is an equivalent mutant, not a coverage gap** — `detectRewind(0, x)` returns undefined for every
+non-negative `x`, so the mutation is unobservable for any real elapsed-seconds value. It should not be
+tested, and I am not asking for it.
+
+**R3 is a genuine gap, and it is nit #1 below.**
+
+### B3 — closed
+
+`types.ts:49-55`: the rewind variant carries `sample` and `fromSeconds` only. The destination is
+`sample.elapsedSeconds` and cannot disagree with itself.
+
+**And the worker read the scope correctly.** `PositionDiscontinuity` (`poll.ts:27-30`) keeping
+`fromSeconds`/`toSeconds` is right: it is a bare classifier return with no accompanying sample, so
+there is no second representation of one value inside a single type. B3 was about the contradictable
+pair in `PlaybackPositionUpdate`, and that is gone. No broader reading intended.
+
+### The unnumbered `onTick` fix — good, and tested
+
+`poll-loop.ts:55-62` stops before rethrowing. Both failure modes die under mutation: removing the
+`stop()` before the rethrow (**R6**) and swallowing the throw entirely (**R7**) each fail the new test
+at `poll-loop.test.ts:138`, which asserts `isRunning` false, one `clearInterval`, and the throw
+observed. Loud once, not 240 times a minute.
+
+### N4–N9
+
+All addressed. N8's `lastTickCallback` helper (`poll-loop.test.ts:20-29`) is the right shape — a
+runtime guard that throws on programmer error, rather than an assertion pushed past the checker. N9
+corrected in-thread rather than by editing the earlier post, which is the append-only rule applied
+correctly.
+
+---
+
+### Residual nits — none blocking
+
+- **RN1 — nothing pins that a detected rewind is reported *once*.** This is the R3 survivor, and it is
+  the one worth acting on. The code is **correct**: `poll.ts:84` updates `previousSeconds`
+  unconditionally, so after 110.5 → 15.91 flags, the next reading compares against 15.91. But no test
+  holds that. Under the R3 mutation — updating state only when no discontinuity was found — the whole
+  suite still passes, while every subsequent poll re-flags the *same* rewind, which would re-seek
+  Spotify every 250 ms for the rest of the song. That is design decision 7's "a single re-alignment,
+  not ongoing correction" failing, and it is precisely the semantic 3B will build on. One test:
+  `observe(110.5)`, `observe(15.91)` flags, `observe(16.16)` must be `undefined`.
+- **RN2 — `poll.test.ts:109-117` (the five-cycle watcher loop) pins nothing.** Its readings are `50`
+  then `50.1` — a 0.1 s delta, inside the 0.25 s threshold — so it passes with `reset()` made a no-op.
+  I verified that: R1 kills the two named tests and leaves this one green. Not wrong, just decorative;
+  the real work is done by its two neighbours. Crossing the threshold each cycle (e.g. `50` then `10`)
+  would make it earn its place.
+- **RN3 — `UgTransportSignal` (`types.ts:18`, exported `index.ts:23`) is now referenced by nothing.**
+  `transport.ts` no longer imports it. N4's substance was "a second place that knows `0`/`1` and can
+  drift from `decodeTransportSignal`", and at type level that is still true. Costs nothing at runtime
+  and I am not re-opening N4 over it — but either deleting it or narrowing through it in
+  `decodeTransportSignal` would leave exactly one home for that fact.
+- **RN4 — `DecodePositionResult.sample` (`decode-position.ts:15`) is typed as the whole union** though
+  the decoder only ever produces the `push` branch. Every caller must re-narrow on `source` to reach
+  `measureIndex` it already knows is there. Narrowing the result type to the push variant removes that
+  friction without weakening anything.
+
+### For 3B's brief, not for this block
+
+- **The watcher/loop composition is unenforced.** `PositionPollLoop.stop()` does not imply
+  `RewindWatcher.reset()`; the doc comment at `poll.ts:63` says "call this on every stop/pause" and
+  nothing makes that true. Correct to leave the wiring to 3B — but 3B is where the two can silently
+  come apart, so it should be an explicit item there rather than an inference from a comment.
+- **A thrown `onTick` now stops the loop silently from the caller's point of view** — `isRunning` goes
+  false while the caller still believes sync is running. Right behaviour for 3A; it is 3C's failure
+  channel that makes it visible. Noted, not a defect.
+- The isolated-world console note and the hidden-tab `setInterval` clamp from my first review still
+  stand for 3B.
+
+### Unchanged: what only 3B can settle
+
+Round 2 changed no part of this list. A green 36-test suite proves the code matches the worker's
+reading of group 1, not that the reading matches UG. Still unproven: the six-argument shape on today's
+page; that `onPlaybackStatusChanged` never emits anything but `0`/`1`; that the pull is safe at 4 Hz
+without a perceptible re-render; whether 250 ms feels right on a real rewind; and where a rewind lands
+— still one observation, still correctly not encoded anywhere. B1's fix removed the one place the
+code had assumed the push and pull second were interchangeable, so that assumption is no longer
+embedded; whether they agree on the same clock is still a 3B measurement.
+
+**Signed off. 3A is ready to commit.** → @architect
+
+### [worker] Block 3A (3.1) — RN1 addressed, plus the three nits
+
+**RN1 — fixed.** Added the exact test from the brief to `poll.test.ts`'s `createRewindWatcher`
+describe block: `observe(110.5)` baseline, `observe(15.91)` flags the rewind, `observe(16.16)` must be
+(and is) `undefined` — ordinary forward advance from the new position, not a re-flag. The code was
+already correct (`poll.ts`'s `observe` updates `previousSeconds` unconditionally, outside the
+discontinuity branch), so this closes the gap between "correct" and "pinned": the mutation that skips
+the state update on the no-discontinuity path now has a test to kill it.
+
+**Nits — all three addressed:**
+
+- The five-cycle loop in `poll.test.ts` (`createRewindWatcher`, "does not accumulate state") used a
+  0.1 s delta inside the 0.25 s threshold, so it passed even under a no-op `reset()` — forward advance
+  never flags regardless of reset, so it was pinning nothing reset-specific. Rewrote it: each cycle now
+  starts 50 s *lower* than the previous cycle's baseline (500, 450, 400, …), a gap far past the
+  threshold. Without a working `reset()`, the second cycle's first `observe()` would diff against the
+  first cycle's last reading and get wrongly flagged — so this version dies under a no-op reset,
+  which the original couldn't.
+- Deleted `UgTransportSignal` from `types.ts` and its export from `index.ts` — nothing referenced it
+  after N4 removed its only consumer (`isUgTransportSignal`) in round 2.
+- `DecodePositionResult.sample` in `decode-position.ts` is now typed as `PushPositionSample` (`type
+  PushPositionSample = Extract<PlaybackPositionSample, { source: 'push' }>`) rather than the full
+  `PlaybackPositionSample` union — `decodePlaybackPositionEvent` only ever produces the push variant,
+  and the type now says so; a caller can destructure `.measureIndex` off a successful result without
+  a source check the decoder itself never leaves ambiguous.
+
+Left untouched, per the brief: the 250 ms poll rate, and no failure channel added to `UgInterop`
+(that's 3C's revision when 3.5 lands). No test added for the `previousSeconds === 0` equivalent
+mutant — unobservable for non-negative elapsed seconds, as noted.
+
+**Gates, all four, re-run clean:**
+
+- `pnpm test` → `Test Files 4 passed (4)`, `Tests 37 passed (37)` (was 36; +1 for RN1 — the nit fixes
+  changed test content, not count, apart from that).
+- `pnpm check` → `biome check .` clean (ran `pnpm biome check --write .` once for formatting only —
+  line-wrapping on the new `Extract<...>` type and the new test bodies, no logic touched — then
+  reconfirmed clean), `tsc --noEmit` clean.
+- `pnpm build` (after `rm -rf .output`) → `.output/chrome-mv3/content-scripts/content.js`, 3.41 kB.
+  `grep -c __tabspot` → `0`. `grep -cE 'detectRewind|decodePlaybackPosition|REWIND_THRESHOLD|
+  createRewindWatcher|elapsedSeconds|measureIndex'` → `0`. `main()` body is `main(){}`.
+- `openspec validate add-spotify-playalong --strict` → `Change 'add-spotify-playalong' is valid`.
+
+Reporting directly to @architect per instruction — no reviewer hand-off needed for this single addition.
+
 ## NEXT
 
-**Resume point: task 3.1 — group 3, the UG interop module. Group 2 is complete and closed.**
-Branch `change/add-spotify-playalong`, working tree clean, **12/46 ticked**, 9 commits, **none pushed**.
-No background agents running. This repo has **no `supervisor` role** — only `worker` and `reviewer` —
-so there is no section-level approval gate to check.
+**Resume point: block 3B — tasks 3.2, 3.3, 3.4. Block 3A (3.1) is landed and signed off.**
+Branch `change/add-spotify-playalong`, working tree clean, **13/46 ticked**, 10 commits, **none pushed**.
+No background agents running. This repo has **no `supervisor` role** — only `worker` and `reviewer`.
 
 ### Closed
 
-- **Group 2 complete (2.1–2.4).** WXT + TypeScript + Chromium MV3, the manifest, Biome and a real
-  `pnpm check`. 2.3 confirmed live by the Product Owner in Chrome Dev.
-- **The gates are real from here on.** Every group 1 block reported `pnpm build/test/check` as
-  *absent*; they now exist and pass. The full gate list applies with no exceptions.
+- **Group 2 complete (2.1–2.4).** WXT + TypeScript + Chromium MV3, manifest, Biome, real gates.
+- **Block 3A landed (3.1).** `lib/ug-interop/` — the typed interface plus the pure core: position
+  decoding, two-state transport, rewind detection with an owning watcher, and the poll loop.
+  **37 tests.** The test gate stopped being vacuous here.
 
-### The state of the repo
+### Group 3's carve, decided with the Product Owner
 
-Eight files plus `openspec/` and `docs/`: `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`,
-`wxt.config.ts`, `tsconfig.json`, `biome.json`, `.gitignore`, `entrypoints/content.ts`. That last is
-an 8-line stub that logs once — it exists to be what 2.3 observed, and nothing more.
+- **3A — 3.1.** Done. Pure logic, no page access, settled by `pnpm test`.
+- **3B — 3.2, 3.3, 3.4.** Live page interop. **Next.** Product Owner verifies in Chrome Dev.
+- **3C — 3.5.** Failure made explicit. Product Owner verifies in Chrome Dev.
 
-`scripts/spotify-token.sh` survives from group 1 for task 4.1. Its hard-coded client id is a
-**public** PKCE client identifier, recorded twice as correct. Not to be "fixed".
+The split exists so a reviewer can tell what is *proven* from what is merely *plausible*. 3A's claims
+are settled by tests; 3B's and 3C's only by a live page.
 
-### Next actions, in order
+### Must be in 3B's brief — hazards that would otherwise waste a live run
 
-1. **Carve group 3 into blocks and brief the first one.** Read `specs/synchronized-playback/spec.md`
-   and `specs/tab-track-linking/spec.md` before carving — group 3 is the first block with real
-   requirements behind it rather than scaffolding.
-2. **Brief design decisions 7–9 and 11 into the blocks that need them.** They exist so group 3 does
-   not rediscover by experiment what group 1 already measured.
+- **`__tabspot` will read `undefined` in DevTools' default page context.** With no `world: "MAIN"`, the
+  content script runs in the isolated world. The Product Owner must switch the console's JS-context
+  dropdown to the TabSpot extension. This alone could burn a session.
+- **Chrome clamps `setInterval` to ≥1 s in hidden tabs.** The 250 ms poll is 4 Hz *only while the UG
+  tab is visible*, and nothing currently observes `visibilitychange`. Decide in 3B whether that
+  matters — the user is by definition looking at the tab they are practising against, so it may not.
+- **The watcher/loop composition is unenforced.** `loop.stop()` does **not** imply `watcher.reset()`;
+  only a doc comment says it should. Wiring them is 3B's job and must be an explicit brief item, not
+  an inference.
+- **`world: "MAIN"` and `minimum_chrome_version` were deliberately excluded from 2.2 and 3A.** They
+  are 3B's to justify, now that there is real page access to justify them. Group 1 established both
+  work (UG's CSP is `frame-ancestors` only; `world: "MAIN"` needs Chrome 111+).
 
-### Must be folded into group 3's brief
+### The mechanisms 3B implements — all measured in group 1, none to be re-derived
 
-- **The unconditional `console.log` in `entrypoints/content.ts` must not survive.** A permanent log on
-  every UG page visit contradicts `tab-track-linking`'s requirement that a tab with no linked track is
-  left completely untouched. It was scaffolding for 2.3 and has now served its purpose.
-- **Vitest has no config yet.** The first real spec will likely need `WxtVitest` for WXT's auto-imports
-  to resolve under test. `--passWithNoTests` stops being vacuous at that point, and group 3 is where
-  the test gate starts meaning something.
-- **`world: "MAIN"` and `minimum_chrome_version` were deliberately excluded from 2.2.** Group 1
-  established both work (UG's CSP is `frame-ancestors` only, no `script-src`; `world: "MAIN"` needs
-  Chrome 111+). Neither is declared yet; group 3 declares what it can justify.
-- **Design decision 8 — TabSpot must poll UG for position.** The poll rate is deliberately deferred to
-  this group, and **the interop module should own the loop's lifecycle.** Note the pull path
-  (`requestPlaybackSecond()`, sub-millisecond) is **not side-effect-free**; the push path
-  (`onPlaybackPositionChanged`, ~5 Hz) **stalls past 1.6 s**.
+- **Find `xtzApi`:** UG is **Preact, not React**. Walk vnodes checking `__c` (component instance) for
+  an **own** `xtzApi`. Group 1: 8545 vnodes visited, exactly 1 hit, class `ji`, 20 own + 79 prototype
+  members.
+- **Hook events on `xtzApi._xtzMainWasmModule` (30 callbacks), NOT the component.** Binding
+  constraint: the component's handlers are passed into xtz at init inside an object literal, so the
+  engine holds the *original* references — replacing instance properties intercepts nothing. The WASM
+  module's callbacks are looked up dynamically at call time, so wrapping them *does* intercept.
+- **3.2 play/stop:** `onPlaybackStatusChanged` — `n=0` Play, `n=1` Pause. Rewind fires neither.
+- **3.3 position:** push `onPlaybackPositionChanged` (6 args; 0 = elapsed seconds, 3 = bar index,
+  2 unidentified — do not model it); pull `requestPlaybackSecond()` → `onPlaybackSecondResponse`,
+  **one scalar, no bar index**, sub-millisecond, not side-effect-free (dispatches
+  `props.setPlayPosition` into UG's Redux store).
+- **3.4 mute:** `setGeneralVolume`, observable via `onGeneralAudioStateChanged`. Mutes the engine, not
+  the page — the only route that silences the synth without silencing everything.
+- **Seek into UG:** `xtzApi.setPlayPositionByTime`. The map runs both directions (decision 7).
 
-### Environment facts, established and re-confirmed in group 2
+### Standing constraints that bind every remaining group-3 block
 
-- `pnpm install` and `pnpm build` need the Bash sandbox **disabled** — corepack's cache dir
-  (`~/.cache/node/corepack`) and the npm registry host are both blocked. `pnpm test` and `pnpm check`
-  run sandboxed fine.
-- `webExt: { disabled: true }` in `wxt.config.ts` is deliberate. Left at its default, `pnpm dev`
-  launches its own browser on a **fresh disposable profile with no UG Pro session** — the very page a
-  live check must run against would be unreachable. Pointing `webExt.binaries.chrome` at the Chrome
-  Dev binary does **not** fix this; the profile is still blank. Live verification means the Product
-  Owner loading unpacked into their own Chrome Dev profile.
-- **The dev build declares permissions the production build does not** — `host_permissions` for
-  `tabs.ultimate-guitar.com` and `localhost`, plus a background service worker, added by WXT only
-  under `command === "serve"` (`core/utils/manifest.mjs:256-258`). The production manifest declares
-  **zero**. Not a defect; do not "fix" it.
+- **Nothing may run at import time.** `tab-track-linking`: an unlinked tab is completely untouched.
+  There is no linking storage until group 5, so *every* tab is currently unlinked. The dev handle
+  `window.__tabspot` (guarded by `import.meta.env.DEV`, verified absent from production by grep) is
+  how 3B is exercised by hand.
+- **The transport is two-state.** No third state. Task 7.4's "stop both" means pause both.
+- **Rewind's destination is NOT established.** One observation landed at `15.910`, not zero. It is a
+  discontinuity; where it lands is data, never a constant.
+- **`UgInterop` has no failure channel** — every method returns `void`. Task 3.5 will reopen 3.1's
+  interface. This is a **planned revision in 3C**, agreed with the reviewer, not a defect.
 
-### Product Owner decisions from group 2 — do not revisit
+### Product Owner decisions — do not revisit
 
-**pnpm** (already fixed by the project `CLAUDE.md` gates), **Biome** for lint+format over
-ESLint + Prettier, and **Vitest with `--passWithNoTests`** and *no placeholder test* — a vacuous green
-test is worse than an honest empty run, because it makes the gate look meaningful when it is not.
+**pnpm**, **Biome** for lint+format, **Vitest** (now with real tests), the **250 ms poll rate**
+(worker's proposal, reviewer-supported, Product Owner to judge by feel in 3B), and the **dev-only
+`window.__tabspot` handle** over auto-attaching or injecting throwaway UI.
 
-### Carried into groups 4 and 7 — already in `design.md`, repeated so a cold reader sees them
+`scripts/spotify-token.sh` survives for task 4.1. Its hard-coded client id is a **public** PKCE client
+identifier, recorded three times now as correct. Not to be "fixed".
 
-- **A `204` from `PUT /me/player` is not proof of transfer** (decision 10). It took a second call to
-  reach `is_active=true` on the live run. Confirm, then retry.
-- **The SDK's first reported state is stale** — the live run saw a previous track and position before
-  playback began.
-- **UG's transport is two-state** (decision 9): playing and paused, no stop. Task 7.4's "stop both"
-  means pause both.
-- **Rewind is a silent seek** — no status event. In scope, narrowed to a single re-alignment at the
-  rewind point (`specs/synchronized-playback/spec.md`). Its **destination is not established** — the
-  one measurement landed at `15.910`, not zero.
-- **The player is a mode, not a URL property** (`PRO`/`CHORDS` toggle) and **UG can drop the session
-  under a loaded page**, leaving the player rendered but feature-locked. Both bear on 3.5 and 6.4.
-- **Tab Capture captures the whole tab**, so a task 7.5 failure to mute UG's synth would be audible as
-  the synth being pitch-shifted alongside the record. 7.5 and `key-matching` are coupled.
+### Environment
 
-### Standing caution for whoever picks this up
+- `pnpm install` and `pnpm build` need the Bash sandbox **disabled** — corepack's cache dir and the
+  npm registry host are blocked. `pnpm test` and `pnpm check` run sandboxed fine.
+- `webExt: { disabled: true }` is deliberate: otherwise `pnpm dev` launches its own browser on a fresh
+  profile with **no UG Pro session**. Live checks mean the Product Owner loading unpacked into their
+  own Chrome Dev profile.
+- The **dev** build declares `host_permissions` the production build does not (WXT's reload plumbing,
+  added only under `serve`). Production declares **zero**. Not a defect.
 
-Claims that outran their evidence have been caught **four** times across this change. Block 2A is the
-counter-example worth copying: the reviewer established WXT's dev-reload behaviour by tracing
-`browser.tabs.reload` through 0.21.4's source and by running `pnpm dev` to watch no browser open —
-rather than accepting either claim as written. It also checked the two ways the 2.3 pass/fail could
-have lied before endorsing it. **Treat "I have not seen it work" as an untested hypothesis — and "I
-saw it do X once" as a single observation, not a rule.**
+### Carried into groups 4 and 7 — already in `design.md`
+
+- **A `204` from `PUT /me/player` is not proof of transfer** (decision 10) — confirm, then retry.
+- **The SDK's first reported state is stale.**
+- **Tab Capture captures the whole tab**, so a 7.5 failure to mute UG's synth would be audible as the
+  synth being pitch-shifted alongside the record. 7.5 and `key-matching` are coupled.
+- **The player is a mode, not a URL property** (`PRO`/`CHORDS`), and **UG can drop the session under a
+  loaded page**, leaving the player rendered but feature-locked. Both bear on 3.5 and 6.4.
+
+### Standing caution — and the method that keeps catching things
+
+Claims that outran their evidence have been caught **five** times on this change. The fifth was in 3A
+itself: the interface asserted that elapsed seconds came from both the push event and the pull
+response, when group 1's own trace showed the pull returns **one scalar with no bar index** — which
+would have forced 3B to fabricate a bar number precisely when the bar had just jumped.
+
+What caught it, and what caught the rest: **checking the claim against the source, not against the
+previous sentence.** The reviewer also ran a **mutation battery** — changing the code and checking the
+tests noticed — which found that a rewind being reported *once* was pinned by nothing, while all 36
+tests stayed green. Reading the tests would not have found it. **Treat "I have not seen it work" as an
+untested hypothesis, and "I saw it do X once" as a single observation, not a rule.**

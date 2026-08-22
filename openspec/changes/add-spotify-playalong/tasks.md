@@ -33,7 +33,7 @@ If group 1 cannot be completed, stop and revisit `design.md` — TabSpot needs a
 All Ultimate Guitar interaction is confined here, so that breakage caused by UG changing its player
 is localised and diagnosable (`design.md`, Risks).
 
-- [ ] 3.1 Define the typed interface this module presents to the rest of TabSpot: play/stop events,
+- [x] 3.1 Define the typed interface this module presents to the rest of TabSpot: play/stop events,
       current position, synth muting
 - [ ] 3.2 Implement play/stop detection using the mechanism found in 1.2
 - [ ] 3.3 Implement position reading using the mechanism found in 1.3
