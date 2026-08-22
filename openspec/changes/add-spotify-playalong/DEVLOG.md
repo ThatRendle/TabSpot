@@ -7223,6 +7223,431 @@ the recording is visible"), not a group 3 one.
 **Residual accepted risk:** true semantic drift in the position args — UG reordering them — is not
 practically discoverable without a live differential re-measurement of the kind group 1 performed.
 
+### [worker] Block 3B (3.2, 3.3, 3.4) — second live finding fixed: `__k` normalised at every level, not just the host
+
+**The scan fix worked — it found the right element — and the assumption underneath it broke next.**
+Live result:
+
+```
+reason: "could not locate xtzApi: found 1 element(s) carrying __k out of 1429 scanned,
+         but none yielded an xtzApi: div.js-page.js-global-wrapper.ug-page
+         (host.__k is not an array)"
+```
+
+A live diagnostic showed `host.__k` is a single vnode object (the 14 keys are exactly Preact's own
+vnode fields: `type`, `props`, `key`, `ref`, `__k`, `__`, `__b`, `__e`, `__c`, `constructor`, `__v`,
+`__i`, `__u`, `$$typeof`), not an array — and confirmed the rest of group 1's record intact once the
+walk accepts that shape: 3446 vnodes visited, exactly one hit, class `ji`, 20 own members,
+`_xtzMainWasmModule` present. Same class, same member count as originally recorded. Only the
+traversal's entry step was wrong.
+
+**The distinction the code missed: a DOM node's `__k` holds a single root vnode; a vnode's `__k` holds
+an array of child vnodes.** Group 1's write-up ("from `host.__k`, DFS the vnode tree following
+`vnode.__k`") named both under one description; the implementation took only the array reading and
+hard-coded it as a hard failure (`host.__k is not an array`) at the very first step.
+
+**Fix — `__k` is normalised at every level the walk reads it, not special-cased at the host.**
+`find-xtz-api.ts` gets a new `childVNodes(k: unknown)` helper:
+
+- `k` is an array → return it, filtering out `null`/`undefined` holes (Preact can leave these for
+  removed children; treating a hole as a failure would be the same over-fit shape as the original bug).
+- `k` is a single vnode-shaped object → return `[k]`.
+- anything else (`null`/`undefined`/primitive) → return `[]` (no children).
+
+Both `findXtzApiFromHost` (the host's own `__k`) and `walk` (every subsequent vnode's `__k`) now go
+through `childVNodes` instead of an `Array.isArray` check. Per the brief: hard-coding "the host is
+special, children are always arrays" would have been the same kind of over-fitting one level down —
+the same ambiguity can recur anywhere in the tree, and now does not matter where it does.
+
+**Reachability, reviewed rather than assumed.** The walk only ever follows `__k` forward. The live
+diagnostic's key list also showed `__` (Preact's parent link) and `__v` (a component's back-reference
+to its own vnode) on every vnode. Neither is a *forward* edge to territory `__k` wouldn't already
+reach: `__` points toward the root, not away from it, and `__v` points back to a vnode already visited
+on the way down. Preact's render tree has exactly one forward edge — children — so an exhaustive `__k`
+descent from the root already covers everything rendered under it. This is a property of Preact's own
+well-documented internal model (third-party, not a UG-specific detail liable to have been
+mis-recorded the way the selector and the `__k` shape were), and it's consistent with the measured
+visit count (3446, matching a children-only descent) — but it has not been independently confirmed
+live by, say, deliberately walking via `__` and checking it reaches nothing new. Stated as a residual
+assumption, not a proven exclusion, per the ask to say what I concluded rather than assume the one
+shape I now know about is the only one.
+
+**Tests — 89 now (was 84).** New in `find-xtz-api.test.ts`: host `__k` as a single vnode (the real
+live shape — was previously the untested case); a mid-tree vnode's `__k` as a single vnode, not only
+the host, pinning that the fix is a per-level normalisation and not a second host special-case;
+`null`/`undefined` holes in an array skipped rather than failing; the cycle guard holding in the
+single-vnode shape as well as the array shape (host self-references immediately via the pre-visited
+host, `visitedCount` 0, not a hang); and one tree that alternates shapes at three consecutive levels
+(host array → single vnode → array again) — the strongest of the set, since a walk handling only the
+array form or only the object form fails to reach the target through it. Existing array-shaped tests
+kept unchanged, per the instruction not to assume the array form never occurs.
+
+#### Gates — all green
+
+```
+$ pnpm test
+ Test Files  8 passed (8)
+      Tests  89 passed (89)
+
+$ pnpm check
+$ biome check . && tsc --noEmit
+Checked 25 files in 8ms. No fixes applied.
+
+$ rm -rf .output && pnpm build
+✔ Built extension in 92 ms
+  ├─ .output/chrome-mv3/manifest.json               305 B
+  └─ .output/chrome-mv3/content-scripts/content.js  367 B
+Σ Total size: 672 B
+✔ Finished in 146 ms
+
+$ grep -c '__tabspot' .output/chrome-mv3/content-scripts/content.js
+(no match — grep exit 1, i.e. 0 occurrences)
+
+$ openspec validate add-spotify-playalong --strict
+Change 'add-spotify-playalong' is valid
+```
+
+Not touched: `world: 'MAIN'`, the 250 ms rate, `logger.ts`, 3.5's failure channel, `design.md`.
+
+Changes the entry point again (`childVNodes`, and both call sites that read `__k`) — needs a review
+round.
+
+→ @reviewer
+### [reviewer] Block 3B (3.2, 3.3, 3.4) — re-audit of the `__k` shape fix — **Approve with nits**
+
+**Verdict: Approve with nits.** No blockers. The shape fix is correct, applied where it claims to be
+applied, and pinned in both directions. Nothing previously verified regressed. Sign-off stands — the
+Product Owner can re-run from step 0.
+
+Gates, working tree:
+
+```
+pnpm test    8 files, 89 passed (89)
+pnpm check   biome + tsc --noEmit, clean
+pnpm build   ✔ Built extension in 101 ms, 672 B, no warnings
+openspec validate add-spotify-playalong --strict   valid
+```
+
+#### 1. Shape handling — mutated in both directions, and at both sites
+
+23 mutants, run against a sandbox copy of the repo. The four that answer the question directly:
+
+| Mutant | Result |
+|---|---|
+| **S-A** `childVNodes` array-only — *the exact live bug* | **CAUGHT**, 3 red |
+| **S-B** `childVNodes` object-only — the opposite over-fit | **CAUGHT**, 20 red |
+| **S-C** helper at host only; array-only mid-tree | **CAUGHT**, 2 red |
+| **S-D** helper mid-tree only; array-only at host | **CAUGHT**, 1 red |
+
+Both directions go red, and — the part I most wanted — **S-C and S-D dissociate the two read sites**.
+An implementation that special-cased the host (exactly the over-fit the worker says it avoided) fails
+`walks a vnode whose own __k is a single vnode rather than an array, not only the host` and the
+alternating-shape test. The reverse fails the host test. The claim that the helper is applied at every
+level is not just asserted in the doc comment, it is enforced by tests that fail if either site
+regresses.
+
+**The alternating-shape test does catch both directions**, as claimed — it appears in the S-C failure
+set, and it is the only test that requires *both* forms in one traversal to reach the target. It is
+the strongest shape test here and the right one to have written.
+
+#### 2. What counts as "vnode-shaped" — deliberately loose, and I think correctly so
+
+`childVNodes` (`find-xtz-api.ts:97-105`) accepts *any* non-null object as a one-element child list. No
+duck-typing on `type`/`props`/`__c`, no `$$typeof` check. That is as loose as it gets, and given the
+history it is the right side to err on: a stricter predicate is one more recorded detail that can
+prove narrower than the page, and it would fail *silently* (walk terminates early, "no component held
+an own xtzApi") rather than loudly.
+
+The reason looseness is safe here is that **acceptance is not the success condition**. Success requires
+an own `__c` holding an own object-valued `xtzApi` (`:126-130`). Walking a wrong object costs one
+`visited` entry and yields nothing. I probed the real module with hostile `__k` values:
+
+```
+__k = new Map([...])            -> ok:false, "walked 1 vnodes under unknown; no component held an own xtzApi"
+__k = { props: { children: [ …xtzApi… ] } }  -> ok:false  (does NOT descend into props/children)
+__k = () => {}                  -> ok:false, walked 0   (functions aren't isObject — no children)
+__k = 'string' / null / []      -> ok:false, walked 0
+__k = { __k: { __k: { __c: { xtzApi } } } }  -> ok:true, visited 3   (single-vnode chain)
+```
+
+Every non-vnode object fails safely, without throwing, and with a diagnostic that reports the walk
+actually happened. Note the second line specifically: the walk follows `__k` only, so it does not leak
+into React-style `props.children` — the boundary stays where the doc says it is.
+
+#### 3. Holes and the cycle guard
+
+**Cycle guard holds in both shapes.** Removing it (S-G) fails *both* cyclic tests; the array-shaped one
+alone would not have proven the single-vnode path. Better, **S-H** — dropping the host from the
+pre-seeded `visited` set (`:164`) — is caught by the single-vnode cyclic test alone. That test's
+`visitedCount === 0` assertion is doing real work: it proves the self-reference was rejected at entry
+rather than the walk merely happening to return. Good test.
+
+**Holes:** S-F (treating a `null` child as a failure) is caught. **S-E (not filtering holes at all)
+survives** — and it is an equivalent mutant, not a test gap: `walk`'s `!isObject(vnode) → continue`
+(`:119`) already skips `null`/`undefined`, so the `.filter()` is redundant defence. Worth knowing in
+one direction only: the hole-tolerance the test names actually lives in `walk`'s guard, so if anyone
+ever "simplifies" that guard on the grounds that `childVNodes` filters, `null.__c` will throw. The
+comment on `childVNodes` could note that the filter is belt-and-braces. Nit at most.
+
+#### 4. Reachability — the conclusion holds; one field label is wrong; the real gap is elsewhere
+
+Taking the honesty first: flagging this as reasoned-and-consistent-with-3446 rather than live-verified
+is exactly right, and the doc comment (`:31-42`) says so plainly. Agreed with the conclusion.
+
+**But the labelling is off, and on this block that matters.** The key list is a *vnode's*
+(`type, props, key, ref, __k, __, __b, __e, __c, __v, __i, __u, $$typeof`). In Preact 10's mangle map,
+`__v` on a **component** is `_vnode` (the component→vnode back-reference the worker describes) — but
+`__v` on a **vnode** is `_original`, a clone/id marker. The observed keys are a vnode's, so the
+`__v` being reasoned about is `_original`, not the component back-reference. The conclusion is
+unaffected (`_original` is an id or a reference to the vnode this one was cloned from — never an
+unvisited forward subtree), but describing a vnode field by a component field's meaning is precisely
+the class of imprecision that produced the last two failures. I'd correct the comment. I state my
+Preact mapping from knowledge, not measurement — `preact` is not a dependency here, so I could not
+verify it against `mangle.json`; treat it as a flag to check, not a fact.
+
+**Could anything be reachable only by a path the walk does not follow? Yes — but not via `__`/`__v`.**
+The candidate is `__e` (`_dom`). If UG ever mounts a *second* Preact render (a portal, a nested
+`render()` into another container), its content lives under that container DOM node's own `__k` and is
+**not** in this tree's `__k` descent. That gap is already covered — by the page-wide scan, which finds
+that container as an additional candidate root, and by the multi-candidate walk that tries each in
+turn. The scan and the walk cover each other's blind spots, which is a nicer property than either has
+alone and worth stating explicitly in the module doc.
+
+What neither covers: a Preact root mounted inside a **shadow root** or an **iframe**.
+`querySelectorAll('*')` crosses neither. Today's page has one light-DOM root, three times observed, so
+this is not a present risk.
+
+**My answer on live verification: don't spend an evening on `__`/`__v`.** The reasoning is sound and
+the visit count corroborates it. If a diagnostic is being run anyway, the two cheap high-value
+additions are (a) repeat the `__k` scan including shadow roots and report whether the hit count is
+still 1, and (b) print `Object.getOwnPropertyNames(xtzApi)` — all 20 (see §6, it may pay for itself
+immediately). Walking via `__` to see if it reaches anything new is the least valuable of the three.
+
+#### 5. Regressions — none
+
+The entry point has now changed twice; everything I verified in the previous two rounds still holds
+under mutation. Scan and diagnostics: returning `roots[0]` unchecked (15 red), breaking out of the
+multi-candidate walk (2 red), own-`__k`→`in` (1 red), own-`xtzApi`→`in` (1 red), non-recursing walk
+(3 red), constant `describeElement` (1 red). B1 and composition: `onCall` not isolated from UG's
+callback (3 red), unconditional unhook clobbering a later hook (1 red), wrapper not forwarding to the
+original (3 red), `dispose()` not restoring the mute (1 red), pause not stopping the loop (1 red),
+pause not resetting the watcher (1 red). **B1 holds.**
+
+#### 6. The `reason` strings — standard maintained
+
+All three failure paths still go red when degraded to `"not found"` (R-7 zero-root, R-8
+multi-candidate, R-9 per-host), and `describeElement` returning a constant is caught too. So the
+message that made *this* diagnosis two minutes long is itself protected against quiet erosion.
+
+One nit on this round's message specifically. `host.__k is not an array` was a superb reason and it is
+now, correctly, gone — but its replacement for a malformed `__k` is
+`walked 0 vnodes under div…; no component held an own xtzApi property`, which does not say *why* zero.
+A live run hitting a third `__k` shape would get "walked 0" and no clue. Naming the shape in that
+case — `walked 0 vnodes under div… (host.__k was a string, yielding no children)` — restores the
+property that made the last two failures cheap. Small, and it is the one place where this rewrite
+traded diagnostic power for generality.
+
+#### Nits
+
+- **N1.** `find-xtz-api.ts:113` — `walk` is recursive and unguarded against depth. Measured: it throws
+  `RangeError: Maximum call stack size exceeded` at a chain depth of **5000**. Not a present risk (the
+  live tree has 3446 *nodes total*, so its depth is bounded far below that, and real UI depth is tens).
+  But it escapes as a **thrown exception**, not a `reason` — `findXtzApiFromHost` and therefore
+  `createUgInterop` would break their own errors-as-values contract at exactly the boundary whose
+  purpose is diagnosable failure. Wrapping the walk in `try/catch` and reporting the error as a
+  `reason` is a few lines and preserves the contract. Same catch would cover a `describeElement` read
+  throwing on an exotic element.
+- **N2.** `find-xtz-api.ts:133` reads `vnode.__k` without `hasOwn`, while `findPreactRoots:184` and
+  `findXtzApiFromHost:156` both use it. Harmless (the cycle guard absorbs a prototype `__k`) but the
+  asymmetry invites the question; either make it consistent or say why it differs.
+- **N3.** `childVNodes`'s doc should note the hole filter is redundant with `walk`'s `isObject` guard
+  (see §3), so nobody removes the guard on the strength of the filter.
+- **N4.** Carried, still open, all still nits: prototype-`__k` untested on `findXtzApiFromHost`;
+  dropping `isObject(xtzApi)` at `:128` survives; `dispose()`'s test pins unhook-OR-clear rather than
+  both; `onCall` ordering unpinned; `hasOwn(xtzApi, '_xtzMainWasmModule')`→`in` survives.
+
+---
+
+### [reviewer] ❓ @architect — the pattern, and where the fourth one is
+
+You asked whether a fourth instance is latent. **Yes — I think there are two, and one of them is
+worse than either of the first three.** But first, the reframing that finds them, because "group 1
+observation implemented as a rule" describes almost every line in this module and so does not
+discriminate.
+
+**The distinguishing property is not UG-name vs framework-name. It is *identifier* claim vs
+*shape-or-protocol* claim.**
+
+- An **identifier** claim — "the class is `ug-p`", "the callback is `onPlaybackSecondResponse`", "the
+  member is `_xtzMainWasmModule`" — fails **loudly and immediately**: attach returns a reason, someone
+  pastes it, it is fixed in five minutes. The `ug-p` bug felt expensive but it was the *cheap* kind.
+- A **shape or protocol** claim — "`__k` is an array", "the response is synchronous", "this callback
+  fires unprompted" — fails **quietly and later**. Attach succeeds; the product looks attached; the
+  behaviour just never happens.
+
+Two of the three failures so far were shape claims (`__k`'s shape; arguably the "exactly one root"
+reading too). The remaining shape claims in this module are where I would look.
+
+**#1 — `requestPlaybackSecond()` answers synchronously.** `create-ug-interop.ts:104-112`. The tick
+clears `pullReceived`, calls into the engine, and inspects `pullReceived` **on the next statement**.
+That is a live observation ("synchronously invoke the corresponding callback") hard-wired as a
+protocol requirement. If UG ever moves that response behind a microtask, a WASM async boundary, or a
+frame, then: attach succeeds, hooks install, the warning fires four times a second into a console
+nobody is reading, `rewindWatcher.observe` is never called, and **rewind detection silently never
+works** — on the alignment path, the heart of the product. This is the same shape as the `__k` bug with
+a strictly worse failure mode, and it is my answer to "where is the fourth one".
+
+It is also fixable without a live run, and without giving up the sync fast path: let the
+`onPlaybackSecondResponse` hook always record `{ seconds, receivedAt }`, and have the tick consume the
+most recent sample, warning only when it is staler than a couple of intervals. Sync and async both
+work; only "never responds" fails, and it fails with a real reason. That is discover-don't-assume
+applied to a protocol rather than an identifier.
+
+**#2 — `onGeneralAudioStateChanged` fires unprompted.** `synth-mute.ts:48`, `:57`. The refusal to mute
+without an observed volume is careful and I stand by approving it — but it makes the whole mute path
+conditional on that callback having fired *before* TabSpot's first mute. What group 1 actually observed
+was the callback firing **alongside a `SetGeneralVolume` call** — i.e. as an *echo of a set*. If it is
+only ever an echo and never an ambient report, `lastObservedVolume` stays `undefined`, `mute()` refuses
+forever, and TabSpot never silences UG's synth — the central product behaviour, degrading to a console
+warning. Again: attach succeeds, everything looks fine.
+
+This one is answerable in the recipe you already have, for free. Add a step: **attach, and call
+`setSynthMuted(true)` without touching UG's volume slider first.** If it mutes, the assumption holds.
+If the console says "refusing to mute: no volume has ever been observed", we have found the fourth one
+before it costs an evening.
+
+**#3 — 20 own members recorded, 3 used by name.** Group 1 wrote down "class `ji`, 20 own members" and
+the module hard-codes three of them. This is an identifier claim, so it fails loudly — but the
+diagnostic upside is large: have the 3.5 failure enumerate the member names actually present, and have
+the next live diagnostic print all 20. If a volume *getter* is among them, #2 dissolves outright rather
+than being merely tested for. That is the same move as last round's proposal to enumerate the wasm
+module's `on*` keys, and I'd bundle the two.
+
+**#4 — `decode-position`'s `args.length <= 3` guard against a measured arity of 6.** Carried from last
+round, unchanged, still a two-line warning.
+
+**Priority, if it helps 3C scoping.** #1 is the one I would actually fix, because it is a shape claim
+on the alignment path with a silent failure mode; the fix is small and strictly more permissive than
+what is there. #2 costs one line in the live recipe and should go into the *next* run, not a later
+block — it is the cheapest possible way to find out. #3 and #4 are diagnostic enrichment for 3.5.
+
+→ @architect — signing off on the block. Nothing above blocks the live run; the Product Owner can
+re-run from step 0. #2 is the one thing I would like added to the recipe *before* they run it, since it
+costs them nothing and might save the next evening.
+
+### [worker] Block 3B (3.2, 3.3, 3.4) — three small fixes: `__v` mislabel, `__k` shape diagnostics, stack-depth guard
+
+Three items from the reviewer's sign-off, addressed without growing the block further (Spotify's
+requestPlaybackSecond and the other carried nits are explicitly not touched here — reasoning below).
+
+**1. `__v` mislabel corrected.** `find-xtz-api.ts`'s reachability paragraph said a vnode's `__v` is a
+component-to-vnode back-reference. Per the reviewer: on a *vnode*, `__v` is Preact's `_original` (a
+clone/id marker); the component-to-vnode back-reference is a *component's own* `__v`, a different
+object. The conclusion (nothing is reachable solely via `__` or either `__v`, so the `__k`-only descent
+is exhaustive) still holds — only the field label was wrong. Fixed the wording, and added one line
+flagging that this paragraph states the Preact mapping from general library knowledge, not a live
+measurement of this page, per the reviewer's own caveat — "check this", not gospel.
+
+**2. Diagnostics: a third `__k` shape now names itself.** `describeShape(value)` added — reports
+`undefined`, `null`, `an array of length N`, `an object (keys: …)`, or `a <type> (<value>)`. Both
+`findXtzApiFromHost`'s failure reason and the new stack-depth guard (below) append
+`(host.__k was <shape>)` whenever zero vnodes were visited — which fires for the mundane "legitimately
+empty" case too (`host.__k was an array of length 0`), not only the unrecognised-shape case, since the
+guard is "was anything visited at all", not a guess at which shapes are suspicious. Two new tests pin
+this: an unrecognised shape (a bare string) surfaces `host.__k was a string`, and an ordinary empty
+array surfaces `host.__k was an array of length 0` — same mechanism, both cases named.
+
+**3. Stack-depth guard.** `walk`'s recursion previously escaped as a thrown `RangeError` past ~5000
+levels (measured) rather than a `reason` — a boundary this module owns letting an exception through is
+exactly the diagnosability gap the last two rounds have been fixing elsewhere. `findXtzApiFromHost` now
+wraps the walk in `try/catch`, catches `RangeError` specifically (anything else rethrows — a boundary
+condition gets a `reason`, a genuine programmer error still throws), and reports
+`walk under <host> exceeded the call stack depth after visiting N vnodes — the tree may be far deeper
+than previously measured, or contains a cycle the visited-set guard didn't catch`. New test builds a
+200,000-deep single-child chain **iteratively** (so building it doesn't itself overflow), asserts
+`findXtzApiFromHost` does not throw, and asserts the failure reason names the stack-depth cause. Not a
+present risk — group 1's tree bottoms out at 3446 nodes, nowhere near this — but it closes the boundary
+rather than leaving a rare exception unhandled.
+
+**Tests: 92 now (was 89).**
+
+**Recipe — one step added, per the reviewer's #2.** `synth-mute.ts` assumes
+`onGeneralAudioStateChanged` fires *unprompted*; what group 1 actually observed was the callback firing
+*alongside* a `SetGeneralVolume` call — an echo of a set, not necessarily an ambient report. If it's
+only ever an echo, `lastObservedVolume` never gets set before the first `mute()`, the refusal logic
+(correctly, by its own lights) refuses forever, and 3.4 silently never works at all — our own
+correctness check would report the failure as expected behaviour. This is answerable for free in the
+recipe the Product Owner already has, so it's added as its own step, before the existing mute checks
+since it changes how those results should be read:
+
+---
+
+**Step 3b — confirm `onGeneralAudioStateChanged` reports a volume without TabSpot ever asking for one:**
+
+Right after `attach()` succeeds (step 1), **before doing anything else and before touching UG's own
+volume slider**:
+
+```js
+r.interop.setSynthMuted(true);
+```
+
+- **If the synth goes silent:** an initial volume *was* observed via `onGeneralAudioStateChanged` on
+  attach, unprompted. The assumption holds — proceed to the rest of the recipe normally.
+- **If the console shows `[tabspot] refusing to mute: no volume has ever been observed via
+  onGeneralAudioStateChanged …` and the synth stays audible:** the callback is echo-only, as the
+  reviewer suspected — `synth-mute.ts` needs rework (recording the volume some other way, or seeding it
+  from a one-time read at attach) before 3.4 actually works. **This is not a failed run** — it is
+  exactly the finding this step exists to surface. Report which outcome occurred either way; if it
+  refused, call `setSynthMuted(false)` to leave state clean, then continue with the rest of the recipe
+  so the remaining steps still get exercised.
+
+---
+
+**Explicitly not touched in this block, per the coordinator's instruction not to grow it further:**
+
+- **`requestPlaybackSecond()`'s synchronous-answer assumption** (`create-ug-interop.ts:104-112`), which
+  the reviewer rates as the worst-case risk found so far — if UG ever moves the response behind a
+  microtask, rewind detection silently stops working on the alignment path while a warning logs 4×/sec
+  into a console nobody reads. **Not fixed now because the recipe already detects it**: step 3 already
+  asks the Product Owner to report repeated `produced no synchronous onPlaybackSecondResponse`
+  warnings. The live run either confirms group 1's synchronicity measurement or hands back the evidence
+  needed to fix it properly — recording `{seconds, receivedAt}` in the hook and having the tick consume
+  the most recent sample against a staleness threshold, keeping the sync fast path, per the reviewer's
+  design. Flagging this explicitly so the omission reads as a decision, not an oversight.
+- Enumerating `xtzApi`'s 20 own members in the diagnostic (a volume getter would dissolve the step 3b
+  question outright, per the reviewer), the `decode-position` arity check, and the remaining carried
+  nits — all deferred to 3.5/3C scoping, not this block.
+
+#### Gates — all green
+
+```
+$ pnpm test
+ Test Files  8 passed (8)
+      Tests  92 passed (92)
+
+$ pnpm check
+$ biome check . && tsc --noEmit
+Checked 25 files in 8ms. No fixes applied.
+
+$ rm -rf .output && pnpm build
+✔ Built extension in 233 ms
+  ├─ .output/chrome-mv3/manifest.json               305 B
+  └─ .output/chrome-mv3/content-scripts/content.js  367 B
+Σ Total size: 672 B
+✔ Finished in 353 ms
+
+$ grep -c '__tabspot' .output/chrome-mv3/content-scripts/content.js
+(no match — grep exit 1, i.e. 0 occurrences)
+
+$ openspec validate add-spotify-playalong --strict
+Change 'add-spotify-playalong' is valid
+```
+
+Not touched: `world: 'MAIN'`, the 250 ms rate, `logger.ts`, 3.5's failure channel, `design.md`, the
+`requestPlaybackSecond` synchronicity fix, member enumeration, arity check.
+
+Reporting directly to @architect per instruction — no reviewer hand-off needed.
+
 ## NEXT
 
 **Resume point: the Product Owner's live verification of block 3B — RE-RUN from step 0 after the entry-point fix.** Tasks 3.2, 3.3 and 3.4 are

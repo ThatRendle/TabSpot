@@ -5,9 +5,12 @@ import {
   findXtzApiFromHost,
 } from './find-xtz-api.ts';
 
-/** A synthetic Preact vnode: `__k` holds children, `__c` holds a component instance. */
+/**
+ * A synthetic Preact vnode: `__k` holds children — either an array of vnodes (a vnode's own shape)
+ * or a single vnode (a DOM node's shape) — and `__c` holds a component instance.
+ */
 interface FakeVNode {
-  __k?: unknown[];
+  __k?: unknown[] | FakeVNode;
   __c?: Record<string, unknown>;
 }
 
@@ -80,7 +83,7 @@ describe('findXtzApiFromHost', () => {
     expect(result.ok).toBe(false);
   });
 
-  it('does not loop forever on a cyclic vnode graph', () => {
+  it('does not loop forever on a cyclic vnode graph (array-shaped __k)', () => {
     const cyclic: FakeVNode = {};
     cyclic.__k = [cyclic];
     const tree = host([cyclic]);
@@ -92,6 +95,143 @@ describe('findXtzApiFromHost', () => {
       // Exactly one vnode is visited before the cycle guard stops re-entry — proof it terminated,
       // not just that it happened to return.
       expect(result.visitedCount).toBe(1);
+    }
+  });
+
+  it('does not loop forever on a cyclic vnode graph (single-vnode-shaped __k)', () => {
+    // A DOM node's __k holds a single vnode, not an array — the shape a live run found the host
+    // actually has. The cycle guard must hold in this shape too, not only the array shape.
+    const cyclic: FakeVNode = {};
+    cyclic.__k = cyclic;
+
+    const result = findXtzApiFromHost(cyclic);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      // The host itself is pre-visited before descent starts, so the self-reference is caught
+      // immediately — zero *additional* vnodes visited, not a hang.
+      expect(result.visitedCount).toBe(0);
+    }
+  });
+
+  it('walks a host whose __k is a single vnode, not an array — the real-world shape a live run found', () => {
+    // Group 1's write-up blurred "host.__k is a single vnode" and "vnode.__k is an array of
+    // vnodes" under one description; a first implementation only handled the array shape and failed
+    // live with `host.__k is not an array`. This pins the actual live shape.
+    const targetXtzApi = { requestPlaybackSecond: () => {} };
+    const singleChildHost = { __k: { __c: { xtzApi: targetXtzApi } } };
+
+    const result = findXtzApiFromHost(singleChildHost);
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.xtzApi).toBe(targetXtzApi);
+    }
+  });
+
+  it('walks a vnode whose own __k is a single vnode rather than an array, not only the host', () => {
+    // The fix normalises __k at every level, not just the host — this pins that a mid-tree vnode
+    // with a single-vnode-shaped __k (not the host) is still walked correctly.
+    const targetXtzApi = { requestPlaybackSecond: () => {} };
+    const tree = host([
+      { __k: { __c: { xtzApi: targetXtzApi } } }, // this vnode's __k is a single vnode, not an array
+    ]);
+
+    const result = findXtzApiFromHost(tree);
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.xtzApi).toBe(targetXtzApi);
+    }
+  });
+
+  it('skips null/undefined holes in a children array rather than treating them as a failure', () => {
+    const targetXtzApi = { requestPlaybackSecond: () => {} };
+    const tree = host([
+      null,
+      undefined,
+      { __c: { xtzApi: targetXtzApi } },
+      null,
+    ]);
+
+    const result = findXtzApiFromHost(tree);
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.xtzApi).toBe(targetXtzApi);
+    }
+  });
+
+  it('walks a tree mixing both __k shapes at different levels — host array, then a single vnode, then an array again', () => {
+    // The strongest shape test: a walk that only handled the array form, or only the object form,
+    // would fail here, since both are needed to reach the target.
+    const targetXtzApi = { requestPlaybackSecond: () => {} };
+    const tree = host([
+      { __c: { other: 1 } },
+      {
+        // this vnode's __k is a single vnode, not an array
+        __k: {
+          __c: {},
+          // and *that* vnode's __k is back to being an array
+          __k: [null, { __c: { xtzApi: targetXtzApi } }],
+        },
+      },
+    ]);
+
+    const result = findXtzApiFromHost(tree);
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.xtzApi).toBe(targetXtzApi);
+    }
+  });
+
+  it('names the shape of host.__k in the failure reason when it is neither an array nor a single vnode', () => {
+    // A third shape — here a string, standing in for anything that isn't array-like or object-like —
+    // must not silently normalise to "0 vnodes, no clue why". describeShape() names it.
+    const tree = host([]);
+    (tree as unknown as { __k: unknown }).__k = 'not a vnode shape at all';
+
+    const result = findXtzApiFromHost(tree);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain('walked 0 vnodes');
+      expect(result.reason).toContain('host.__k was a string');
+    }
+  });
+
+  it('names an ordinary empty-array __k in the same way — the diagnostic fires whenever nothing was visited, not only on an unrecognised shape', () => {
+    const tree = host([]);
+
+    const result = findXtzApiFromHost(tree);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain('host.__k was an array of length 0');
+    }
+  });
+
+  it('reports a failure rather than throwing when the tree is deeper than the call stack can walk', () => {
+    // Group 1's tree bottoms out around 3446 vnodes; this builds a single-child chain far past the
+    // measured ~5000-deep call-stack limit, iteratively (not recursively, so building it doesn't
+    // itself overflow), and asserts the walk converts the RangeError into a reason instead of
+    // letting it escape as a thrown exception.
+    const depth = 200_000;
+    let chain: FakeVNode = {};
+    for (let i = 0; i < depth; i++) {
+      chain = { __k: chain };
+    }
+    const tree = host([chain]);
+
+    let result: ReturnType<typeof findXtzApiFromHost> | undefined;
+    expect(() => {
+      result = findXtzApiFromHost(tree);
+    }).not.toThrow();
+
+    expect(result?.ok).toBe(false);
+    if (result && !result.ok) {
+      expect(result.reason).toContain('exceeded the call stack depth');
     }
   });
 });
