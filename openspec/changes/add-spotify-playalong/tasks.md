@@ -11,10 +11,10 @@ If group 1 cannot be completed, stop and revisit `design.md` — TabSpot needs a
       elapsed time or as a bar/beat location (decides `design.md` decision 7)
 - [x] 1.4 Determine whether UG's synth output can be silenced without silencing the page entirely
 - [x] 1.5 Determine whether the tab's tempo data is reachable, as the fallback for 1.3
-- [ ] 1.6 Prove the Spotify Web Playback SDK can be injected into and run inside a UG Pro tab page,
+- [x] 1.6 Prove the Spotify Web Playback SDK can be injected into and run inside a UG Pro tab page,
       and measure the precision of its `player.seek()` — latency, accuracy and variance (decides
       `design.md` decision 6, re-aimed by ADR-0004)
-- [ ] 1.7 Confirm the external pitch shifter's Tab Capture mode shifts the SDK's audio in the UG tab
+- [x] 1.7 Confirm the external pitch shifter's Tab Capture mode shifts the SDK's audio in the UG tab
       page and preserves timing, and that it coexists with TabSpot driving that page (ADR-0004) —
       Tab Capture on UG's own synth is already confirmed working by the Product Owner
 - [ ] 1.8 Write the findings into `design.md`, closing open questions 1–4 and confirming or revising

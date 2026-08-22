@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "TabSpot Spike \u2014 Page Context Probe (1A)",
+  "name": "TabSpot Spike \u2014 UG Player & Spotify SDK Probe",
   "version": "0.0.1",
-  "description": "Throwaway spike for openspec change add-spotify-playalong, blocks 1A (task 1.1), 1B (tasks 1.2-1.5), and 1C (tasks 1.6-1.7). Observes only, with recorded exceptions in 1B (a position read) and 1C (real seeks, which is the task): 1A proves a content script can reach tabs.ultimate-guitar.com's own JS context; 1B recons UG's xtz player engine (play/stop, position, synth-mute path, tempo data); 1C measures Spotify web player seek latency/accuracy/variance via currentTime and the Web API. Not part of the shipped extension.",
+  "description": "Throwaway spike for openspec change add-spotify-playalong, blocks 1A (task 1.1), 1B (tasks 1.2-1.5), and 1C-revised (tasks 1.6-1.7, re-aimed by ADR-0004; the original 1C for an open.spotify.com tab is abandoned, see FINDINGS-1C.md). Observes only, with recorded exceptions in 1B (a position read) and 1C-revised (real playback and seeks, which is the task): 1A proves a content script can reach tabs.ultimate-guitar.com's own JS context; 1B recons UG's xtz player engine (play/stop, position, synth-mute path, tempo data); 1C-revised injects the Spotify Web Playback SDK into a UG Pro tab page, makes it the active Connect device, and measures player.seek() latency/accuracy/effectiveness/variance plus repeated pause/resume/restart cycles after one human gesture. TabSpot processes no audio (ADR-0004) — no AudioContext, no tabCapture. Not part of the shipped extension.",
   "minimum_chrome_version": "111",
   "content_scripts": [
     {
@@ -34,6 +34,16 @@
       ],
       "world": "MAIN",
       "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://tabs.ultimate-guitar.com/*"
+      ],
+      "js": [
+        "spotify-sdk-probe.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_idle"
     }
   ],
   "web_accessible_resources": [

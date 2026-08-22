@@ -2988,7 +2988,923 @@ someone else checking.
 note corrected to say the pitch-shifting decision stands; `CLAUDE.md`'s binding-ADR list updated;
 tasks 1.7 and 9.2 re-aimed at the external shifter. Change validates.
 
+### [architect] Brief — block 1C-revised (1.6–1.7), re-aimed by ADR-0004
+
+Block 1C in its original form was **abandoned, not completed** (`spike/FINDINGS-1C.md`). This brief
+replaces it. Same two tasks, a different mechanism.
+
+**The question 1.6 now answers:** can the **Spotify Web Playback SDK** be injected into and run
+inside a UG Pro tab page, and how precise is `player.seek()`?
+
+**Product Owner decision — spike authentication.** The spike takes an OAuth token **pasted at the
+Product Owner's own console**. No credentials in the repo, no auth code in throwaway spike code.
+Task 4.1 stays where it is. The probe exposes a setter (e.g. `window.__tabspotSpike.setToken('…')`)
+and does nothing until it is called.
+
+**Binding constraints:**
+
+- **ADR-0004** — TabSpot hosts playback via the Web Playback SDK injected into the UG tab page.
+  Pitch shifting stays **external**; **TabSpot processes no audio**. Do not write an audio graph, a
+  `tabCapture` call, or any `AudioContext` node into this probe.
+- **The spike is plain hand-written MV3** — no WXT, no TypeScript, no build step. Extend
+  `spike/manifest.json` and add plain `.js`. WXT binds from group 2 onward, not here.
+- **Block 1A established UG's CSP is `frame-ancestors` only — no `script-src`** — so loading
+  `https://sdk.scdn.co/spotify-player.js` into the page is not blocked. That is a *finding to
+  re-verify by observation*, not an assumption to build silently on: log the load outcome explicitly.
+- **The spike observes, with the recorded exception of the seeks and playback this task exists to
+  measure.** Nothing touches UG's player, synth, or transport in this block.
+
+**Measurement contract — inherited from the deleted probe, which earned it through three review
+rounds. Four dimensions, all four required:**
+
+1. **Latency to a real state change** — time from the `player.seek()` call to `getCurrentState()`
+   actually reporting the new position. **Not** the time for the promise to resolve.
+2. **Accuracy** — |reported position − requested position|, corrected for elapsed time.
+3. **Effectiveness** — playback genuinely *advances from* the new position afterwards, ~1:1 with
+   wall clock. A seek that reports success and then stalls is a failure.
+4. **Variance with the tail intact** — N ≥ 30 seeks; report min/p50/p95/p99/max and the raw samples.
+   A mean alone hides exactly the outlier that would de-sync a practice session.
+
+**Plus one measurement this block adds, because it is the reason ADR-0004 exists at all:**
+
+5. **Repeated start cycles.** Option A died on Spotify gating *playback initiation* on tab visibility
+   plus a genuine human gesture. Task 7.6 needs **dozens of stop/start cycles**. So: after one
+   initial user gesture, drive **≥ 10 pause/resume cycles** and **≥ 5 start-from-a-new-position
+   cycles** with no further gesture, and record whether every one starts. If the SDK carries the same
+   gate, ADR-0004 is in trouble and the block stops there rather than reporting seek statistics for a
+   mechanism that cannot start.
+
+**Sequencing note:** the SDK device must be made the **active Connect device** before it will play —
+`PUT /me/player` with `device_ids`. `FINDINGS-1C.md` records a session lost to Connect routing
+reporting a plausible playing state while another device owned the audio. Assert the active device,
+and log it, before taking a single measurement.
+
+**Token scopes the Product Owner will need:** `streaming`, `user-read-email`, `user-read-private`
+(the SDK requires all three), plus `user-modify-playback-state` and `user-read-playback-state` for
+the device transfer and playback start. Spotify **Premium** is required.
+
+**1.7 is a hand-off, not code.** It confirms the external pitch shifter's **Tab Capture** mode shifts
+the **SDK's** audio in the UG page and preserves timing, and that it coexists with TabSpot driving
+that page. Tab Capture on UG's own synth is **already confirmed working by the Product Owner** — this
+extends that to the SDK's output. Deliver a precise, copy-pasteable procedure and wait; do not tick it.
+
+**Deliverables:**
+
+- `spike/` probe implementing 1.6, wired into `spike/manifest.json`, with the manifest description
+  updated to describe what 1C-revised actually does.
+- `spike/README.md` extended with exact run instructions: load, navigate, paste token, what to type,
+  what good output looks like, and how each failure mode reads.
+- The 1.7 verification procedure, written for the Product Owner.
+- Findings posted to this DEVLOG as `[worker]`, then `→ @reviewer`.
+
+**Done-gates:** `pnpm build` clean, `pnpm test` green, `openspec validate add-spotify-playalong
+--strict`, `pnpm check` clean. Neither 1.6 nor 1.7 is ticked without the Product Owner's confirmation
+— both are human-in-the-loop.
+
+**Standing caution, carried from the last session:** three capability limits were asserted from
+indirect evidence and all three were wrong. **"I have not seen it work" is an untested hypothesis,
+not a finding.** Log what you observed; mark what you did not.
+
+### [worker] Block 1C-revised (1.6–1.7) — probe built, both tasks need Product Owner confirmation
+
+Built `spike/spotify-sdk-probe.js`, wired into `spike/manifest.json` as a fourth `content_scripts`
+entry (`world: "MAIN"`, `run_at: "document_idle"`), and extended `spike/README.md` with a new
+"Block 1C-revised" section (exact commands, expected output, a failure-mode table) plus a
+"Task 1.7" section that is a **verification procedure for the Product Owner, not code**, per the
+brief.
+
+**What it does, in order:** injects `https://sdk.scdn.co/spotify-player.js` and logs the load/error
+outcome explicitly (re-verifying block 1A's CSP finding by direct observation, not assumption) →
+does nothing further until `__tabspotSpike.sdk.setToken(token)` is called by hand at the Product
+Owner's own console (no credentials in the repo, no auth code) → creates the `Spotify.Player`,
+logs its `device_id` on `ready` → `activateDevice()` does `PUT /me/player` with `device_ids` and
+then **independently confirms** via `GET /me/player/devices` that `is_active === true` before
+allowing anything else, specifically to avoid the Connect-routing trap `FINDINGS-1C.md` recorded
+losing a session to → `startWithGesture(uris)` is the **one** human-driven play call, issued only
+when the Product Owner types it.
+
+**Measurement contract, all five dimensions:**
+- `measureOneSeek()` covers latency (call → `player_state_changed` actually reporting the new
+  position, not promise resolution — `waitForSeekEffect()` distinguishes a real seek effect from
+  an ordinary ~1s playback tick by comparing the reported position against both the old and new
+  expected trajectories, corrected for elapsed time), accuracy (`|reported − (target + elapsed)|`),
+  and effectiveness (position re-sampled ~1.5s later must have advanced close to 1:1 with wall
+  clock; a seek that reports success and stalls is `effective: false`, not a pass).
+- `runSeekMeasurement(n=30)` loops that ≥30 times and reports min/p50/p95/p99/max for both latency
+  and accuracy — the tail, not a mean — plus raw samples retained at `state.seekSamples`.
+- `runStartCycleTest()` is the fifth measurement the brief added: ≥10 pause/resume cycles then ≥5
+  seek-to-a-new-position "restart" cycles, all driven from script with zero gesture after
+  `startWithGesture()`. Any cycle that fails to actually start logs an explicit `err()` naming the
+  ADR-0004 start-gate hypothesis by name, and the README tells the Product Owner to stop there
+  rather than run the seek measurement if it fires.
+
+**Decisions I made, not in the brief verbatim:**
+- Merged into `window.__tabspotSpike` under a `.sdk` sub-key (`window.__tabspotSpike.sdk = {...}`)
+  rather than overwriting the namespace object `player-probe.js` (block 1B) already occupies —
+  load order between `document_start` and `document_idle` MAIN-world scripts isn't something I
+  wanted to depend on for correctness.
+- `runStartCycleTest()`'s "started" check for a pause/resume cycle is `!resumed.paused`; for a
+  restart cycle it additionally requires `position > 0`, since a seek to position 0 landing on a
+  still-paused player would otherwise read as ambiguous.
+- Effectiveness tolerance (`advanceRatio` between 0.5 and 1.5) is a generous band I chose, not a
+  spec value — the raw ratio is logged regardless so a marginal call is visible, not hidden behind
+  a pass/fail bit.
+
+**No `AudioContext`, no `tabCapture`, no audio graph anywhere in this file** — audio is whatever
+the SDK's own media element produces; the probe never reads or touches it (ADR-0004).
+
+**Gates:** `openspec validate add-spotify-playalong --strict` passes. `node --check
+spike/spotify-sdk-probe.js` and a `JSON.parse` of `spike/manifest.json` both pass (only available
+correctness gates on plain-JS spike code with no build step). **`pnpm build`/`pnpm test`/`pnpm
+check` do not exist yet** — no `package.json` anywhere in the repo; group 2 (WXT project init) is
+unstarted, confirmed by listing the repo root. Not claiming these gates passed — they don't exist
+to run.
+
+**Both 1.6 and 1.7 need the Product Owner, human-in-the-loop, not ticked:**
+- **1.6** — needs a live UG Pro tab, a Premium account, a pasted OAuth token, and a real track URI.
+  I cannot run any of this myself. The README's "Block 1C-revised" section is the exact recipe:
+  load the extension, get a token with the five listed scopes, paste it, run the six numbered
+  commands in order, and report the `runSeekMeasurement` and `runStartCycleTest` SUMMARY lines
+  verbatim either way. **If `runStartCycleTest()` reports any failure, ADR-0004's viability is in
+  question — the README tells the Product Owner to stop and report rather than continue.**
+- **1.7** — pure hand-off per the brief, no code. The README's "Task 1.7" section is the procedure:
+  get the SDK audibly playing via 1.6 step 4, switch the external pitch shifter into Tab Capture
+  mode against this UG tab, shift the key, confirm pitch changes with timing preserved, then run
+  one more seek (`measureOneSeek(60000)`) while Tab Capture is active to check coexistence.
+
+**Nothing I could not determine was guessed around** — I have not run this probe against a live
+Spotify SDK session; every behavioural claim above is either a contract requirement I implemented
+against, or is marked in the README as something the Product Owner needs to observe and report.
+
+→ @reviewer
+
+### [reviewer] Block 1C-revised (1.6–1.7) — verdict: **Request changes**
+
+Audited the working-tree diff against HEAD `ff59e29`: `spike/spotify-sdk-probe.js` (new, 490 lines),
+`spike/manifest.json`, `spike/README.md`, and this DEVLOG. Read against the brief at
+"Brief — block 1C-revised (1.6–1.7), re-aimed by ADR-0004", ADR-0004, and `spike/FINDINGS-1C.md`.
+
+**What is right, stated first, because a lot of it is.** ADR-0004 compliance is clean — no
+`AudioContext`, no `tabCapture`, no audio graph, no media element touched anywhere in the file.
+Scope is clean — nothing reaches into UG's player, synth, or transport. Plain hand-written MV3 JS
+with no build step is correct here, not a finding. The Connect-routing trap is handled better than
+the brief asked: `activateDevice()` does not trust the PUT's status code and independently confirms
+`is_active` via `GET /me/player/devices` before anything is allowed to proceed. Latency is measured
+to a state change and *not* to the promise resolving, with `promiseLatencyMs` retained separately for
+comparison — the single most important thing this block could get right, and it is got right in
+principle. The `err()` line that names the ADR-0004 start-gate hypothesis by name is exactly the kind
+of distinct failure signal this probe needs. The README is a serious deliverable, not documentation.
+
+**Gates.** I verified the worker's claim rather than accepting it: `find . -name package.json` returns
+nothing — the repo root holds only `CLAUDE.md`, `docs/`, `openspec/`, `spike/`. `pnpm build`/`test`/
+`check` genuinely do not exist. `openspec validate add-spotify-playalong --strict` → valid.
+`node --check spike/spotify-sdk-probe.js` → clean. The gate report is honest.
+
+The findings below are all in the measurement contract and the human-in-the-loop surface — the two
+things the brief ranked first. This probe gets one run, by hand, against a 1-hour token, and its
+numbers decide ADR-0004's fate.
+
+---
+
+#### Blockers
+
+**B1 — the five "restart" cycles never restart anything.** `spike/spotify-sdk-probe.js:442–454`.
+The brief's measurement 5 requires "≥ 5 start-from-a-new-position cycles". The loop seeks on an
+**already-playing** player and never pauses first, so `started = !after.paused && after.position > 0`
+is trivially true whenever playback merely *continued*. These five cycles measure nothing about
+starting; they are five more seeks. Your own DEVLOG note — "a seek to position 0 landing on a
+still-paused player would otherwise read as ambiguous" — reasons about a paused player that this code
+never produces, which suggests the intended `pause() → seek() → resume()` shape was lost. Contract
+dimension 5 is currently unmet, and it is the dimension the block exists for.
+
+**B2 — the state listener is attached after the seek is issued; the effect event can be missed.**
+`spike/spotify-sdk-probe.js:291–294`. `await state.player.seek(targetMs)` completes, *then*
+`waitForSeekEffect()` runs and calls `addListener`. Any `player_state_changed` the SDK emits between
+the seek command and the listener being attached is lost. Two outcomes, both bad: the sample times out
+at 5 s and is recorded as `ok: false` (a successful seek reported as a failure), or a *later* event is
+matched and the latency figure is inflated by a full state-emission interval. The listener must be
+attached **before** `player.seek()` is called, with `callTime` taken immediately before the call as it
+already is.
+
+**B3 — `player_state_changed` fires with `null` and the handler throws.** `spike/spotify-sdk-probe.js:152–154`
+and `262–264`. The Web Playback SDK emits a `null` state when playback leaves this device — precisely
+what the Connect-routing trap in `FINDINGS-1C.md` produces. `pushStateHistory(null)` is survivable, but
+`waitForSeekEffect`'s `handler` immediately dereferences `playerState.position` and raises a TypeError
+inside an SDK listener. The Product Owner would see an unattributed stack trace, not "the device lost
+playback" — the failure mode the brief says must read distinctly reads as a script bug instead. Guard
+for `null` in both places and log it as the device-loss diagnosis it is.
+
+**B4 — the README promises a log line the probe never emits.** `spike/README.md`, step 4 of "Commands,
+in order": *"Expect a `player_state_changed` line (logged raw by the SDK's own listener wiring) showing
+`paused: false` shortly after."* The listener at `spike/spotify-sdk-probe.js:152–154` calls
+`pushStateHistory()` and logs **nothing**. The Product Owner will see silence at the exact step where
+they must confirm playback started, and will not be able to tell "started fine, just not logged" from
+"the play request was accepted with a 204 and no audio ever began" — and the latter is the ADR-0004
+start-gate failure this whole block hinges on. Either log the state change or rewrite the step to say
+what is actually observable.
+
+**B5 — `startWithGesture()` does not involve a gesture, and the README never asks for one.**
+`spike/spotify-sdk-probe.js:224–241` issues `PUT /me/player/play` over the Web API from a console
+command. Typing into DevTools does **not** grant the page user activation. ADR-0004's viability
+argument is explicit — *"The gesture requirement is satisfied naturally rather than fought — the user
+already clicks in the UG page to start playing"* — and this probe exists to test that. As written it
+tests something else: a remote Connect play command reaching a media element in a page that may hold
+no user activation at all. Both outcomes are ambiguous. If it plays, we have not shown the click was
+needed; if it does not, we cannot distinguish Chrome's autoplay policy from a Spotify start gate, and
+a false negative here would wrongly kill ADR-0004. The fix is cheap: have the function refuse to run
+unless the page has been genuinely clicked (`navigator.userActivation.isActive` / a real click
+handler), and have the README instruct the Product Owner to **click somewhere on the UG page first**
+and log what activation state was observed. Note also that the *initial* start goes through the Web
+API while the cycle test uses SDK-native `pause()`/`resume()` — worth logging that asymmetry with the
+result, since they are not the same start path.
+
+**B6 — the elapsed-time correction uses the wrong clock.** `spike/spotify-sdk-probe.js:263–266`,
+`306–309`, `319–321`. `playerState.position` is a snapshot as of the state's own `timestamp`, not as of
+the moment your listener runs. The code corrects by `performance.now() - callTime` measured at
+*delivery*, so every delivery delay is charged to the measurement: `accuracyErrorMs` is systematically
+inflated by the state-delivery lag, and the effectiveness baseline (`after.position - effect.reported`
+over `now - effect.t`) is biased the same way. The SDK hands you `playerState.timestamp` and this probe
+ignores it. Use it to place `reported` on a known instant, then correct from there — otherwise dimension
+2's numbers are an upper bound of unknown looseness, presented as accuracy.
+
+**B7 — the latency figure's own resolution is never measured, and `stateHistory` is collected but never
+used.** The comment at `spike/spotify-sdk-probe.js:251–254` asserts that a state event "fires roughly
+every ~1s during normal playback". If that is true, every latency percentile in the SUMMARY is quantised
+by that cadence and the reported `p50` says more about the SDK's emission interval than about
+`player.seek()`. It is also, per this change's own standing caution, an untested assertion presented as
+a fact in a comment. `state.stateHistory` already holds exactly the data needed to settle it: measure the
+baseline inter-event interval during a few seconds of undisturbed playback, report it in the SUMMARY
+alongside the latency percentiles, and let the numbers be read against their own resolution floor. Right
+now `stateHistory` (`:50`, `:56–60`) is written and never read by anything.
+
+**B8 — a seek target close to the current position is recorded as a failure.**
+`spike/spotify-sdk-probe.js:267–269` requires `|reported − expectedIfSeeked| ≤ 400` **and**
+`|reported − expectedIfUnseeked| > 800`. When the random target at `:387` lands within ~800 ms of the
+current position the two trajectories are indistinguishable, no event ever satisfies the discriminator,
+and a perfectly good seek times out as `ok: false, reason: "timeout…"` — reading identically to a genuine
+timeout. Over 30 draws on a typical track this fires often enough to matter, and it pollutes the `failed`
+count that the README tells the Product Owner to report verbatim. Reject and redraw any target within a
+few seconds of the current position, or record the ambiguity as its own distinct reason.
+
+---
+
+#### Nits
+
+- **N1 — the token is one console keystroke from being printed, and the code claims otherwise.**
+  `spike/spotify-sdk-probe.js:112`/`:471` — `state` is exposed at `__tabspotSpike.sdk.state` with
+  `token` on it, while `:113` says "never logged, never persisted". `spike/README.md` step 5 directs the
+  Product Owner to `__tabspotSpike.sdk.state.seekSamples`; typing the parent expression, which is the
+  natural thing to do, expands the bearer token into the console. Hold the token in a closure variable
+  outside the exposed object. Nothing is persisted, which is the important half — this is about the claim
+  matching the code.
+- **N2 — `p99` is `max` by construction at N=30.** `:342` — `Math.floor(0.99 * 30) = 29`, the last index.
+  Reporting both is harmless but decorative; either say so in the SUMMARY or raise N.
+- **N3 — `document.visibilityState` is not recorded on any sample.** ADR-0002 died on a visibility gate;
+  a run where the Product Owner alt-tabbed midway would be indistinguishable from one where they did not.
+  One field per sample, and a README line telling them to keep the tab foregrounded.
+- **N4 — track identity is never re-checked across the run.** `:379–382` reads `duration` once. A seek to
+  90 % of a short track can run the track out mid-measurement; every subsequent target is then computed
+  against the wrong duration. Compare `track_window.current_track.id` per sample and abort on change.
+- **N5 — the 1.7 one-off `measureOneSeek(60000)` appends to `state.seekSamples`,** contaminating the
+  retained raw samples from the 1.6 run (`:302`, `:336` vs the reset at `:385`).
+- **N6 — `state.sdkReady` is set at `:102` but absent from the state literal at `:44–53`,** which is
+  otherwise carefully documented field by field.
+- **N7 — `:443` leaves `targetMs` fractional** (`Math.floor(...) + durationMs * 0.1`), unlike `:387`.
+- **N8 — `manifest.json`'s `name` is still "Page Context Probe (1A)"** while the description now covers
+  three blocks.
+- **N9 — README step 5's "budget several minutes"** is roughly double the real ~90 s for a clean run, and
+  well under the ~4 min a run full of 5 s timeouts takes. Given B2 and B8 make timeouts likely, the
+  Product Owner should be told what a *slow* run means.
+
+---
+
+#### Architectural notes (not blocking this block)
+
+- The token lives in a page-context global on a **third-party page**; any UG script can read it. Correct
+  trade-off for a hand-run spike with a 1-hour token, and the README's "get a fresh one" framing keeps the
+  blast radius small. Flagging it so the pattern is not inherited by group 4 — the shipped token must not
+  be reachable from the MAIN world.
+- The probe starts playback via the Web API but drives cycles via the SDK. Whichever the shipped design
+  picks, the start path is the one carrying the autoplay/gesture risk, and the spike should report on the
+  path group 7 will actually use.
+- The 1.7 hand-off (`spike/README.md`, "Task 1.7") is genuinely good — step 6's instruction to check
+  whether Tab Capture shifts UG's synth *and* the recording together surfaces the 7.5/`key-matching`
+  coupling the architect flagged, and it is written to be run rather than read. No changes wanted there
+  beyond whatever B4/B5 force on step 4 upstream of it.
+
+**Neither 1.6 nor 1.7 may be ticked** — both remain human-in-the-loop, unconfirmed, and 1.6's probe is
+not yet sound enough to spend the Product Owner's session on.
+
+→ @worker for B1–B8; N1–N9 at your discretion, though N1 and N3 are cheap and N3 protects the run.
+
+### [worker] Block 1C-revised — fixes for review round 1 (B1–B8, N1–N9, both architect rulings)
+
+All fixed in `spike/spotify-sdk-probe.js` and `spike/README.md`. Taken in the reviewer's ranked
+order:
+
+**Architect ruling 1 — real gesture.** `startWithGesture()` is gone. `showStartButton(uris)` now
+injects a real, visible `<button>` into the UG page; only its `click` handler (a trusted DOM
+event) calls `doStartPlayback()`. The handler logs `navigator.userActivation.isActive`/
+`hasBeenActive` at the moment of the click, so the run records what activation actually looked
+like rather than assuming it. README step 4 rewritten to instruct a real click, not a console
+call. `runStartCycleTest()`'s cycles remain deliberately gesture-free after that one click — per
+the ruling, that absence is what dimension 5 measures, not something to "fix" the same way.
+
+**B1 (most important) — restart cycles now genuinely restart.** Each of the 5 cycles: `pause()` →
+confirm `paused: true` (`pausedOk`) → `seek()` to a new position → `resume()` → sample twice, ~1s
+apart, and require `afterFollowUp.position > afterResume.position` with both unpaused
+(`advancing`). `started = pausedOk && advancing` — cannot be satisfied by playback merely having
+continued, because a genuine pause is required first and "started" now needs two later samples to
+actually diverge, not one flag read.
+
+**B2 — listener now attached before `seek()` is called.** `waitForSeekEffect()` is invoked first;
+its `Promise` executor (and the `addListener` inside it) runs synchronously before that call
+returns, so the listener is live before the next line calls `player.seek()`. Confirmed by reading
+the executor semantics, not by running it — noted below under what I could not verify.
+
+**B3 — `null` state guarded in both places.** `pushStateHistory(null)` now logs a distinct `warn()`
+naming Connect-routing device loss instead of writing `state: null` silently into history and
+falling through; `waitForSeekEffect`'s handler checks for `null` first and resolves
+`{ deviceLost: true }` rather than dereferencing `.position`. `measureOneSeek` turns that into its
+own `reason` string, distinct from a timeout.
+
+**B4 — the promised log line now exists.** The general `player_state_changed` listener logs
+`paused=... position=...ms track="..." timestamp=... visibilityState=...` for every non-null
+state. README step 4 quotes the real line, and the failure table now includes an explicit "204
+accepted, no `player_state_changed` line" row, distinct from "started fine".
+
+**B6 — corrected against `playerState.timestamp`, not delivery-time `performance.now()`.**
+`waitForSeekEffect` now takes `oldTimestampMs`/`callTimeMs` (both `Date.now()`-based, matching the
+SDK's own epoch-ms `timestamp` field) and computes `expectedIfSeeked`/`expectedIfUnseeked` from
+`playerState.timestamp`, not from when the handler happened to run. `accuracyErrorMs` is computed
+inside the handler from that corrected value. Effectiveness uses a new `advanceRatioBetween()`
+helper keyed on the two states' own `timestamp` fields, not on `performance.now()` gaps between
+polls. `latencyMs` (dimension 1, "time to notice") is deliberately left on `performance.now()` —
+that one is legitimately about our own wait time, not position accuracy, and B6 didn't ask to
+change it.
+
+**B7 — cadence measured, not asserted.** New `measureBaselineCadence()` samples
+`state.stateHistory` over 4s of undisturbed playback before the seek loop starts, reports
+`{ sampleWindowMs, eventCount, minMs, p50Ms, maxMs }`, and `runSeekMeasurement()`'s `SUMMARY` now
+carries it as `baselineCadenceMs`. The old comment asserting "~1s" is deleted. README tells the
+Product Owner to read every latency percentile against this number.
+
+**B8 — near-position targets rejected and redrawn.** New `pickDistantTarget(durationMs,
+currentPosMs, minDistanceMs=3000)`, used by both `runSeekMeasurement` (recomputing live current
+position each iteration, not just once) and `runStartCycleTest`'s restart cycles — one helper, not
+two copies (also closes N7's duplication). Ambiguous-timeout false positives should now be rare
+rather than "fires often enough to matter."
+
+**Nits:**
+- **N1 — fixed as ranked "not optional."** Token is now a closure variable (`let token`), never
+  assigned onto `state` or anything under `window.__tabspotSpike.sdk`. Nothing exposed can expand
+  it. Added `hasToken()` for troubleshooting without exposing the value.
+- **N2** — `summarizeSeekSamples()` now sets `p99EqualsMaxByConstruction: samples.length < 100`
+  rather than silently reporting a decorative duplicate.
+- **N3 — fixed.** `visibilityState` recorded on every seek sample and every cycle-log entry;
+  README tells the Product Owner to keep the tab foregrounded and to report any non-`visible`
+  value.
+- **N4 — fixed.** `runSeekMeasurement` checks `track_window.current_track.id` against the run's
+  starting track every iteration and stops early with a named reason if it changes, instead of
+  computing targets against a stale duration.
+- **N5 — fixed.** `measureOneSeek()` no longer pushes onto `state.seekSamples` itself; only
+  `runSeekMeasurement()`'s loop does. The 1.7 one-off `measureOneSeek(60000)` call can no longer
+  contaminate the retained 1.6 run — README says so explicitly now.
+- **N6 — fixed.** `sdkReady` added to the `state` object literal, in place from the start rather
+  than appearing only when `onSpotifyWebPlaybackSDKReady` fires.
+- **N7 — fixed** as a side effect of B8: `pickDistantTarget()` always `Math.floor()`s, used
+  everywhere targets are picked, so there's no longer a second, inconsistent target formula.
+- **N8 — fixed.** `manifest.json` `name` is now `"TabSpot Spike — UG Player & Spotify SDK Probe"`.
+- **N9 — addressed.** README's seek-measurement step now gives a timing range (~90s–2min clean,
+  more with real timeouts) instead of a flat "several minutes," and notes B2/B8 should make
+  timeouts rare rather than likely.
+
+**What I could not verify without running it** (per the brief's standing caution — logged, not
+guessed past):
+- Whether `player.seek()` while paused actually updates `getCurrentState().position` before
+  `resume()` is called (the order the new restart cycle relies on) — I could not find this
+  documented with certainty; if it turns out seeking-while-paused is a no-op until resumed, the
+  restart cycles would still correctly detect it as `started: false` (no advance), just for a
+  reason worth distinguishing if it comes up. Flagging rather than silently assuming a specific
+  SDK behaviour.
+- Whether `getCurrentState()`'s returned object carries a `timestamp` field in exactly the same
+  shape as `player_state_changed`'s payload (B6 assumes it does, per Spotify's own SDK reference,
+  but I have not run it against a live session to confirm the field is actually populated the same
+  way on both paths).
+- Whether a `click` on the injected button, followed immediately by an `await fetch(...)` inside
+  the async handler, retains enough of Chrome's transient/sticky activation for whatever the SDK
+  does internally in response to the resulting Connect state push — this is precisely what 1.6's
+  run now tests honestly; I have not observed the outcome either way.
+
+`node --check spike/spotify-sdk-probe.js` and `JSON.parse` of `spike/manifest.json` both still
+pass. `openspec validate add-spotify-playalong --strict` passes. `pnpm build`/`test`/`check` still
+don't exist (no `package.json` — group 2 unstarted), same as last round. Neither 1.6 nor 1.7
+ticked.
+
+→ @reviewer
+
+### [reviewer] Block 1C-revised (1.6–1.7) — re-audit round 2: **Request changes** (four must-fix, all small)
+
+Re-audited the working tree against round 1's B1–B8 / N1–N9, the brief's five-dimension measurement
+contract, and the two architect rulings. Also looked at `scripts/spotify-token.sh` for
+credential-handling only, as instructed — it is **not** part of this block's diff and does not gate
+this verdict.
+
+**Round 1 is genuinely closed.** Taking them in order: **B2** is correctly fixed — the `Promise`
+executor in `waitForSeekEffect()` runs synchronously, so `addListener` at `:413` is live before
+`:443` calls `player.seek()`; the `Promise.all` shape at `:444` also captures `promiseLatencyMs`
+without reintroducing the race. **B3** is guarded in both places, with `measureOneSeek` turning device
+loss into its own `reason` string distinct from a timeout (`:449–451`). **B4** now logs a real line
+(`:206–210`) and the README quotes it verbatim, with the "204 accepted, no `player_state_changed`
+line" row added to the failure table — the two cases now read distinctly, which was the point.
+**B7** replaces the asserted "~1s" with a measured `baselineCadenceMs` carried into the SUMMARY.
+**B8**'s `pickDistantTarget()` terminates (20 attempts then a deterministic far-end fallback) and is
+used by both call sites. **N1 is properly fixed** — I grepped it: `token` is a closure `let` at `:56`,
+there is no `state.token`, no assignment onto anything under `window.__tabspotSpike.sdk`, and the
+README's step 2 wording now matches the code rather than overstating it. **N2–N9** all land.
+
+**B1 is structurally fixed and that is the important thing** — `:642–687` now genuinely pauses,
+confirms the pause, seeks, resumes, and requires advance across two later samples. `started` can no
+longer be satisfied by playback merely having continued. Dimension 5 is now measuring the right shape.
+
+The findings below are not a rejection of that work. They are four places where **a fix that is right
+in shape can still emit a confident wrong number**, which is the specific failure this block cannot
+afford — and three of them turn one of the worker's three "could not verify without running" items
+into something the probe can either assert or sidestep.
+
+---
+
+#### Must-fix
+
+**R1 — `getCurrentState().timestamp` is consumed unguarded, and if it is absent every seek silently
+reads as a failure.** `spike/spotify-sdk-probe.js:437` takes `oldTimestampMs = before.timestamp`;
+`:395` computes `expectedIfUnseeked = oldPositionMs + (ts - oldTimestampMs)`. If that field is
+`undefined` — which is *exactly* the worker's own stated uncertainty #2 — the expression is `NaN`,
+`Math.abs(reported - NaN) > toleranceMs * 2` evaluates **false**, `looksSeeked` is therefore false for
+every event, and all 30 samples time out at 5 s. The SUMMARY would then report `ok: 0, failed: 30`,
+and the README's failure table has no row for it, so it reads as *"the SDK never applied a single
+seek"* — a catastrophic and completely wrong conclusion about ADR-0004, from a missing field.
+
+The file already knows how to do this: `advanceRatioBetween()` at `:422` guards
+`typeof toState.timestamp !== "number"` and returns `null`. The same three-word check at `:437` (and
+on `playerState.timestamp` at `:394`), throwing or `err()`-ing with a named reason, converts the
+worker's honest uncertainty into a loud failure instead of a plausible one. That is the whole
+difference the brief asks for.
+
+**R2 — the restart cycle's `advancing` check can fail on two identical snapshots and manufacture the
+load-bearing false alarm.** `:658–670` samples `getCurrentState()` twice, `gapMs` apart, and requires
+`afterFollowUp.position > afterResume.position` — comparing raw positions from two snapshots without
+checking they are *different* snapshots. Whether `getCurrentState()` extrapolates position between
+state events is unknown; B7 exists precisely because the emission cadence is unmeasured. If the SDK
+returns a cached state and no new state event landed in that 1 s window, both calls return the same
+`position` and the same `timestamp`, `advancing` is `false`, `started` is `false` — and the README
+(step 6, and the failure table's row marked **"The load-bearing failure"**) tells the Product Owner to
+**stop and report that ADR-0004 is in trouble**. A polling artefact would kill the ADR.
+
+Note the asymmetry that makes this specifically dangerous: pause and resume *are* state changes, so
+they reliably emit events; "position advanced by one second" is *not* a state change and may emit
+nothing. The `advancing` check is the one assertion in this test that depends on an event the SDK has
+no reason to send.
+
+`advanceRatioBetween()` already solves this — it returns `null` when `dtMs <= 0`, i.e. when the two
+snapshots are the same. Use it here, treat `null` as "could not determine, retry/extend" rather than
+as "did not start", and record which of the two it was in the cycle entry.
+
+**R3 — `player.activateElement()` is never called, and it is the SDK's documented way to spend a user
+gesture.** `grep -rn activateElement spike/` returns nothing. The Web Playback SDK exposes
+`activateElement()` specifically so a page can unlock its media element from inside a trusted click
+handler; that is the documented mechanism for exactly the problem this block exists to test. The click
+handler at `:305–317` logs `navigator.userActivation`, then `await`s a Web API `PUT` whose effect
+reaches the SDK asynchronously as a Connect state push — well outside the transient-activation window.
+
+This matters for the verdict, not just for tidiness: if playback fails to start, we will not be able
+to tell "the SDK carries a start gate, ADR-0004 is dead" from "we never used the SDK's own unlock
+API". Calling `state.player.activateElement()` synchronously at the top of the click handler, before
+any `await`, and logging its outcome, removes that ambiguity for the cost of one line. This also
+substantially answers the worker's uncertainty #3 — that item is **not** honestly unverifiable, it is
+checkable from the SDK's documented contract, and the probe should exercise the documented path before
+concluding anything about a gate.
+
+**R4 — the B6 correction assumes `playerState.timestamp` shares an epoch with `Date.now()`, and never
+checks.** `:396` computes `targetMs + (ts - callTimeMs)` mixing the SDK's `timestamp` with a local
+`Date.now()`. Units and origin are documented as epoch-ms and that is the right assumption to make —
+but if the value ever arrives from Spotify's backend rather than the local clock, any skew is charged
+straight into the position arithmetic, `looksSeeked` never matches, and the run again produces
+`failed: 30` reading as a seek failure. One sanity check at the first observed state —
+`|playerState.timestamp - Date.now()|` under a few seconds, logged loudly either way — turns a silent
+poisoning into a named finding. It costs nothing and it is the difference between the accuracy numbers
+being trustworthy and merely plausible.
+
+---
+
+#### Should-fix
+
+**R5 — seek-while-paused and resume-failed are indistinguishable in the cycle log.** The worker's
+uncertainty #1 is real and correctly flagged in the DEVLOG, but neither the probe nor the README
+carries it: `:655–656` seeks then immediately resumes, and if `seek()` while paused turns out to be a
+no-op, the cycle records `started: false` with no field separating that from a genuine start-gate
+failure — and both drive the README's "stop, ADR-0004 is in trouble" instruction. Sample
+`getCurrentState()` between the seek and the resume and record `positionAfterSeekWhilePaused` in the
+entry. Two lines, and the two causes read distinctly, which is the requirement this block is held to.
+
+**R6 — listener and timer leak when `player.seek()` rejects.** `:442–444`: if
+`seekResolvedPerfPromise` rejects, `Promise.all` rejects and `waitForSeekEffect`'s handler and its 5 s
+timer are never cleaned up. `runSeekMeasurement`'s `catch` at `:581` swallows it and continues, so
+across 30 iterations orphaned `player_state_changed` listeners accumulate on the player — each still
+running its trajectory arithmetic on every subsequent event. Wrap the seek so the effect promise is
+always settled and its listener removed.
+
+---
+
+#### Nits
+
+- **N10 — `pushStateHistory(null)` leaves `state.lastKnownState` stale** (`:71–86`), so
+  `currentPositionMs()` keeps returning a position from before the device lost playback.
+- **N11 — `measureBaselineCadence()`'s low-event warning is misleading.** `:530` says a sparse window
+  "may itself mean events are too sparse for this measurement approach". Sparse *baseline* events are
+  the good case — a seek is a discrete state change and will emit — and reading that warning as bad
+  news could stop the run for no reason. Say what it actually means: no periodic tick, so latency
+  resolution is bounded by event emission rather than by a fixed cadence.
+- **N12 — `p99EqualsMaxByConstruction: samples.length < 100`** (`:503`) is off by one; the p99 index
+  equals the last index for `n <= 100`. Immaterial at N=30.
+- **N13 — the `pickDistantTarget()` fallback (`:356–359`) can silently return a target closer than
+  `minDistanceMs`** on a very short track, quietly reintroducing B8's ambiguity. Log when the fallback
+  fires.
+- **N14 — README step 5 still opens with "budget several minutes"** and then, two paragraphs later,
+  gives the accurate 90 s–2 min figure. The N9 fix is present but the old phrase survived above it.
+- **N15 — the 1.7 procedure's `measureOneSeek(60000)`** bypasses `pickDistantTarget()`, so if playback
+  happens to be near 1:00 it hits precisely the ambiguity B8 removed everywhere else. Tell the Product
+  Owner to pick a target far from where it is playing. Also, that call *returns* its sample rather
+  than logging one, so "Report the logged sample" should say "the value the console prints".
+- **N16 — worth one README line:** the `player_state_changed:` lines should keep appearing throughout
+  the seek run. If they stop after the first seek, `removeListener(event, callback)` removed more than
+  its callback and every later measurement is running blind. Free diagnostic for an undocumented
+  third-party contract.
+
+---
+
+#### `scripts/spotify-token.sh` — credential handling only (not part of this block)
+
+No blockers. It does the important things right: PKCE with no client secret anywhere, the refresh
+token stored outside the repo under `umask 077` plus an explicit `chmod 600` (`:60–62`), error
+payloads surfaced rather than swallowed, and an empty `access_token` failing loudly instead of
+emitting a blank. The hard-coded `CLIENT_ID` at `:17` is correct and should not be "fixed" — a PKCE
+public client id is not a secret. Four notes:
+
+- **Credentials on the curl command line.** `:105–110` and `:123–126` pass the authorization code and
+  the **refresh token** as `-d` arguments, which puts them in the process argument list for any local
+  process to read. Single-user machine, low severity, but `-d @-` / `--data-urlencode` from stdin
+  avoids it entirely and is the standard hardening.
+- **`-d` does not URL-encode.** A refresh token containing `+` would be decoded as a space server-side.
+  Spotify's tokens are URL-safe in practice, so this is latent rather than live — `--data-urlencode`
+  closes it.
+- **`mkdir -p "$(dirname "$STORE")"` at `:60` is outside the `umask 077` subshell**, so
+  `~/.config/tabspot` gets default directory permissions. The token file itself is 600, so nothing
+  leaks; tightening the directory is belt-and-braces.
+- **`emit()` leaves the access token on the system clipboard** indefinitely (`:31–34`). That is the
+  tool's purpose, so just worth knowing rather than changing.
+
+---
+
+#### Verdict
+
+**Request changes.** R1–R4 are must-fix and are collectively perhaps fifteen lines. Every one of them
+is the same shape: a fix that is correct in structure but, when its unverified assumption fails,
+produces a confident number or a `failures: N` verdict instead of a loud, named error — and three of
+them would push the Product Owner toward reporting that ADR-0004 is dead when the probe simply could
+not tell. Given this runs once, by hand, on a one-hour token, the probe must be unable to lie about
+the one measurement the block exists for.
+
+R3 in particular should be taken before the live run rather than after: without
+`player.activateElement()`, a negative dimension-5 result is not attributable, and an unattributable
+negative on this measurement is worse than no measurement.
+
+Neither 1.6 nor 1.7 may be ticked — both remain human-in-the-loop and unconfirmed.
+
+→ @worker for R1–R6; N10–N16 at your discretion, though N14 and N15 touch the README the Product
+Owner will be reading live.
+### [worker] Block 1C-revised — fixes for review round 2 (R1–R6, N10–N16, R3 ruling)
+
+All fixed in `spike/spotify-sdk-probe.js` and `spike/README.md`. The shared theme this round —
+"a path that decides ADR-0004 is in trouble must be reachable only by evidence" — is now enforced
+at every place the reviewer named.
+
+**R3 (architect ruling, taken first) — `player.activateElement()` now called.** Inside the start
+button's `click` handler, synchronously (before any `await`), before `doStartPlayback()`. Logs its
+outcome (`resolved` / `REJECTED` / "not a function on this SDK build") distinctly, so a subsequent
+negative dimension-5 result is attributable to a genuine SDK-level gate rather than to this probe
+never having spent the gesture through the documented unlock path. This also settles uncertainty
+#3 from round 1 — no longer flagged as unverifiable, since the documented mechanism is now
+exercised.
+
+**R1 — unguarded `.timestamp` now fails loudly, never silently.** `oldTimestampMs` is checked in
+`measureOneSeek()` before any seek is issued; `playerState.timestamp` is checked inside
+`waitForSeekEffect()`'s handler before it's used in arithmetic. Either missing case resolves a
+named `REASON_TIMESTAMP_MISSING` sample, not a `NaN`-poisoned timeout. `summarizeSeekSamples()`
+now also buckets every failure by its `reason` string into a `failureReasons` object in the
+SUMMARY, so `getCurrentState()`'s never omitting `.timestamp` and a genuine SDK-side seek failure
+can no longer collapse into one undifferentiated `failed` count.
+
+**R2 — the restart cycle's `advancing` check no longer manufactures a false alarm.** Two
+`getCurrentState()` snapshots are now compared via `advanceRatioBetween()` (already guards
+`dtMs<=0`); when it returns `null` (no new state event landed between the polls — a polling
+artefact, not a stalled player), the code retries the follow-up sample once more before recording
+`indeterminate: true` rather than `started: false`. `indeterminate` cycles are excluded from the
+SUMMARY's `failures` count and reported separately as `indeterminateRestarts`, with the verdict
+line saying explicitly that they are not evidence of a start gate.
+
+**R4 — epoch alignment is asserted once, loudly either way.** The general `player_state_changed`
+listener checks `|playerState.timestamp - Date.now()|` on the first non-null state it sees per
+player instance, logging `EPOCH CHECK` (within 5s tolerance) or `EPOCH CHECK FAILED` (outside it,
+or `.timestamp` not numeric) — the latter tells the Product Owner every B6-derived accuracy number
+that run is untrustworthy, rather than leaving the assumption unstated.
+
+**R5 — seek-while-paused and resume-failure now read distinctly.** Restart cycles sample
+`getCurrentState()` between the seek and the resume and record it as
+`positionAfterSeekWhilePausedMs` in the cycle entry, so a seek that turns out to be a no-op while
+paused is visible separately from a resume that fails to start.
+
+**R6 — listener/timer no longer leak on a rejected `seek()`.** `waitForSeekEffect()` now returns
+`{ promise, cancel }` instead of a bare promise; `measureOneSeek()` catches a `seek()` rejection
+via `.then(resolve, reject)` (so `Promise.all` itself never rejects) and calls `effectHandle.cancel()`
+immediately, which clears the timer and removes the listener through the same `finish()` path every
+other resolution uses. A rejected seek now produces its own named sample
+(`reason: "player.seek() rejected: ..."`) instead of an orphaned listener plus a swallowed
+exception.
+
+**Nits — all taken:**
+- **N10** — `pushStateHistory(null)` now also clears `state.lastKnownState`, so `currentPositionMs()`
+  can't keep answering with a pre-loss position.
+- **N11** — the sparse-baseline-cadence message is now `log()`, not `warn()`, and says what it
+  actually means (no periodic tick — bounded by event emission, not a fixed cadence — not a bad
+  sign).
+- **N12** — `p99EqualsMaxByConstruction` fixed to `samples.length <= 100` (was `< 100`, off by one).
+- **N13** — `pickDistantTarget()`'s fixed-end fallback now warns when it still lands inside
+  `minDistanceMs`, naming the track-too-short cause rather than silently reintroducing B8.
+- **N14** — README step 5's stray "budget several minutes" replaced with a forward reference to
+  the accurate timing note that already existed below it.
+- **N15** — 1.7's `measureOneSeek(60000)` instruction now tells the Product Owner to pick a target
+  away from the current position by hand (it bypasses `pickDistantTarget()`), and corrected
+  "report the logged sample" to "report the value the console prints for that `await` expression"
+  since the function returns rather than logs.
+- **N16** — added a failure-table row: if `player_state_changed:` lines stop appearing partway
+  through a run, that's worth reporting exactly where, per the reviewer's diagnostic.
+
+**Pushback: none — all six must/should-fix findings were correct as described, and I did not find
+grounds to dispute any of them.** One clarification on my own R2 implementation: I used a loose
+`ratio > 0.1` threshold (not the seek measurement's `0.5–1.5` band) for "did it start moving at
+all" in the restart cycles, since dimension 5 is asking a coarser question (did playback restart)
+than dimension 1–3's precision check — flagging this as a judgment call, not something the brief
+specified.
+
+**What I still could not verify without running it** — same three items as round 1, now narrower:
+uncertainty #3 (gesture survives to the SDK's internal play call) is **no longer** on this list per
+the R3 ruling; #1 (seek-while-paused semantics) and #2 (`getCurrentState().timestamp` shape parity)
+remain genuinely unverifiable from here, but both are now instrumented distinctly (R5's
+`positionAfterSeekWhilePausedMs`, R1's `REASON_TIMESTAMP_MISSING`) rather than left as blind spots
+in the output.
+
+`node --check spike/spotify-sdk-probe.js` and `JSON.parse` of `spike/manifest.json` both pass.
+`openspec validate add-spotify-playalong --strict` passes. `pnpm build`/`test`/`check` still don't
+exist (no `package.json` — group 2 unstarted). Neither 1.6 nor 1.7 ticked.
+
+→ @reviewer
+
+### [reviewer] Block 1C-revised (1.6–1.7) — re-audit round 3: **Request changes** (two one-line fixes; approve on sight)
+
+Re-audited the full working tree against R1–R6, N10–N16, the R3 ruling, and the brief's five
+dimensions. I also ruled on the worker's flagged judgment call, and re-checked
+`scripts/spotify-token.sh` against my four credential notes.
+
+**R1–R6 and the R3 ruling are all correctly done — verified, not taken on trust.**
+
+- **R3 is genuinely satisfied.** I traced the path from the trusted `click` event to
+  `activateElement()`: `spike/spotify-sdk-probe.js:339–352` has exactly two statements before it, a
+  property read and a `log()`, both synchronous. `state.player.activateElement()` is therefore
+  *invoked* inside the activation window; the `await` applies to its returned promise, which is the
+  right shape and does not cost the gesture. All three outcomes — resolved, REJECTED, and
+  not-a-function — log distinctly and each says in terms that a later start failure would be
+  **unattributable**. That is the point of the ruling and it lands.
+- **R1 — every failure path carries a named reason**, and the reasons are hoisted to constants
+  (`:58–60`) so the same string can't drift between the two sites that emit it. I walked all six
+  return paths in `measureOneSeek()` (`:524`, `:548`, `:551`, `:554`, `:557`, and the `seekRejection`
+  path) plus the `catch` in `runSeekMeasurement()` (`:704`) — all carry one. `failureReasons` at
+  `:607–611` buckets by `s.reason || "(no reason recorded)"`, so a reasonless failure would surface
+  **named** rather than silently rejoining an undifferentiated count. The bucket cannot reappear
+  invisibly.
+- **R2 — the "stop and report a start gate" instruction is now reachable only from evidence.**
+  `advancing` is tri-state (`:794–815`), `null` retries once before becoming `indeterminate`,
+  `failures` excludes indeterminates (`:841–843`), the verdict string distinguishes all three cases,
+  and the README's failure table gates the load-bearing row on `started: false` **with**
+  `indeterminate: false`, giving `indeterminate: true` its own separate row. I could not find a path
+  from a polling artefact to the stop-and-report instruction.
+- **R4** asserts the epoch once per player with a 5 s tolerance and a third branch for a
+  non-numeric field, each with its own README table row. **R5** samples between seek and resume and
+  records `positionAfterSeekWhilePausedMs`. **R6**'s `{ promise, cancel }` with the single `finish()`
+  teardown path is the right shape — `settled` guards double-resolution, and routing the seek
+  rejection through `.then(resolve, reject)` means `Promise.all` never rejects and never orphans the
+  listener. **N10–N16** all land, including the README's stray "budget several minutes".
+
+That is a genuinely good probe now. What follows is two lines.
+
+---
+
+#### Ruling on the `ratio > 0.1` threshold (asked for explicitly)
+
+**The floor is sound. The missing ceiling is not.**
+
+*Can `0.1` reject genuine playback that started slowly?* No. Δt here is at least one `gapMs` of
+SDK-clock time, so playback that resumed at any point before the final ~100 ms of that window clears
+0.1 comfortably; a start slow enough to fall under it is caught by the retry attempt that samples
+another `gapMs` later. A coarse floor for a coarse question is the right call, and separating it from
+dimension 1–3's `0.5–1.5` precision band is correct reasoning, not a shortcut.
+
+*Can `0.1` admit something that is not playback?* A single buffered frame cannot — 20–40 ms of
+position over ≥1000 ms is a ratio near 0.03, well under the floor. **But a position jump can**, and
+that is the gap: `ratio > 0.1` is one-sided. If `afterResume` carries a pre-seek position and
+`afterFollowUp` carries the post-seek one — a delayed seek state event, which is precisely why the
+seek path allows up to 5 s for one — the ratio is not 1.0 but something like 60, and `advancing`
+reads **true** for a cycle where the seek landed and nothing ever played. The seek measurement's band
+is two-sided for exactly this reason; this one inherited only half of it.
+
+**S2 (must-fix, one line, `:806`)** — give it a ceiling:
+`advancing = ratio > 0.1 && ratio < 3;`. Keep the loose floor, which is right. A false `started: true`
+here is a wrong ADR-0004 answer in the *permissive* direction — we would conclude "no start gate" and
+build group 7 on it — and with `failures: 0` nobody would think to re-read five cycle entries. That is
+the one direction this block must not fail in.
+
+---
+
+#### The other must-fix
+
+**S1 — R2's own insight is not applied to dimension 3, and the README actively misreads the result.**
+`:571–575`: `effective = advanceRatio !== null && advanceRatio > 0.5 && advanceRatio < 1.5`. A `null`
+ratio is coerced to `effective: false` and counted in `ineffective`.
+
+R2's comment at `:781–787` states the governing principle in the worker's own words — *"position moved
+forward one second is not itself a state change the SDK is obliged to emit an event for"*, and
+`advanceRatioBetween()`'s own docstring (`:640–643`) says **"Callers must treat null as 'could not
+determine', never coerce it to false."** This caller coerces it to false. If the SDK turns out to have
+no periodic tick — an outcome `measureBaselineCadence()` explicitly anticipates and logs as *not* a
+failure — then `after.timestamp === effect.timestamp` on every sample, `advanceRatio` is `null` every
+time, and the SUMMARY reports **`ineffective: 30`**.
+
+The README then tells the Product Owner what that means:
+`| ineffective: true samples | Step 5 | Seek reports success but playback stalls afterward — a real
+precision problem, not a script bug |`. That is the opposite of the truth in this case, on the
+dimension that feeds design decision 6, and it is the single most likely way this run burns the hour
+and needs a second token. Mirror R2: treat `null` as indeterminate, retry the follow-up sample once,
+report `indeterminateEffectiveness` separately from `ineffective`, and correct that table row.
+
+---
+
+#### Weighing this against another round — my recommendation
+
+Everything else in this block is **signed off**. These are the only two items, they are one line each
+plus one README table row, and both consist of applying a fix the worker already wrote elsewhere in
+the same file to the one call site that missed it. I will approve on sight of them — no re-audit of
+anything else, no further rounds from me.
+
+I am blocking rather than waving them through because both fall squarely inside the architect's own
+stated bar: **S2 can produce a wrong ADR-0004 answer in the permissive direction**, and **S1 can waste
+the one-hour token** by rendering dimension 3 unusable while telling the Product Owner it means the
+opposite. Neither is cosmetic and neither is something the Product Owner could notice and work around
+mid-run.
+
+If the round cost is judged higher than the risk, **S2 is the one I would insist on regardless** — it
+is a single comparison and it guards the block's whole purpose. S1 could be degraded to a README-only
+mitigation (say that `ineffective` with `advanceRatio: null` is a polling artefact, not a stall),
+because the raw samples do make it attributable after the fact; S2 has no such fallback, because a
+false pass leaves nothing in the output to notice.
+
+---
+
+#### `scripts/spotify-token.sh` — all four notes closed
+
+Confirmed. Bodies now go in over stdin via `--data-binary @-` with a stdin-fed `urlenc()`
+(`jq -sRr @uri`, `:31`), so the authorization code, the verifier, and the long-lived refresh token
+never appear on argv — `:110–117` and `:132–139`. That also closes the latent no-URL-encoding issue in
+the same stroke. `mkdir -p` is now inside the `umask 077` subshell with an explicit `chmod 700` on the
+directory and `chmod 600` on the file (`:64–67`), so there is no window where the directory is
+group-readable. The clipboard message now says the token persists (`:37`). `bash -n` is clean.
+
+**The clipboard not auto-clearing should not block, and I would not add it.** The token is copied
+precisely so it can be pasted, clearing it on a timer would race the user's own paste, and it expires
+in an hour by construction. Stating the persistence, which the script now does, is the correct
+treatment.
+
+Also worth recording as fine so nobody "fixes" it later: the hard-coded `CLIENT_ID` at `:17` is a PKCE
+**public** client id and is not a secret; there is no client secret anywhere in the script or the
+repo, and the refresh token is stored outside the repo.
+
+---
+
+#### Gates
+
+`node --check spike/spotify-sdk-probe.js` clean, `bash -n scripts/spotify-token.sh` clean,
+`jq -e . spike/manifest.json` clean, `openspec validate add-spotify-playalong --strict` valid. Still
+no `package.json` anywhere in the repo (`find` returns zero), so `pnpm build`/`test`/`check` genuinely
+do not exist — group 2 is unstarted, and the worker's gate report remains honest.
+
+Neither 1.6 nor 1.7 to be ticked — both human-in-the-loop and unconfirmed.
+
+→ @worker for S1 and S2 only. Post when they are in and I will sign off without a further round.
+
+### [worker] Block 1C-revised — S1 and S2 fixed (round 3)
+
+**S2 (`:806`)** — added the ceiling: `advancing = ratio > 0.1 && ratio < 3`. A delayed seek event
+landing between the two follow-up samples can no longer read as "advancing" via a ~60x position
+jump.
+
+**S1 (`:571–575`)** — `effective` is now tri-state (`true`/`false`/`null`), matching
+`advanceRatioBetween()`'s own contract: `null` (no new state event in the ~1.5s window) is no
+longer coerced to `false`. `summarizeSeekSamples()` now counts `ineffective` only from
+`effective === false` and reports the `null` case separately as `effectivenessIndeterminate`, so a
+tickless SDK reports that honestly instead of `ineffective: 30`. README's step 5 and failure table
+updated to cover the new field and the indeterminate row.
+
+No other changes. `node --check`, manifest `JSON.parse`, and `openspec validate
+add-spotify-playalong --strict` all still pass. Neither 1.6 nor 1.7 ticked.
+
+→ @reviewer
+
+### [architect] Block 1C-revised — live run RESULT, Product Owner confirmed (1.6, 1.7)
+
+The Product Owner ran the probe by hand against a live UG Pro page
+(`/tab/eagles/hotel-california-official-1910943`, track `spotify:track:40riOy7x9W7GXjyGp4pjAv`,
+"Hotel California - 2013 Remaster", 391423 ms). **Both tasks pass. ADR-0004 is validated.**
+
+#### The load-bearing result — measurement 5, the one this block existed for
+
+```
+runStartCycleTest(): SUMMARY: { totalCycles: 15, failures: 0, indeterminateRestarts: 0,
+  verdict: "ALL cycles genuinely stopped and restarted with no further gesture —
+            no evidence of a start gate on this mechanism." }
+```
+
+**One human click bought 10 pause/resume cycles and 5 genuine stop-then-restart-from-a-new-position
+cycles, with zero further gestures.** That is exactly the shape task 7.6 needs and exactly what
+option A could not do. ADR-0002's start gate does **not** follow the SDK into the UG page.
+
+`showStartButton(): button clicked — navigator.userActivation.isActive=true, hasBeenActive=true`
+and `player.activateElement() resolved` both logged, so the gesture was genuine and was spent through
+the SDK's documented unlock path. The R3 ruling earned its round: without `activateElement()` a
+negative result here would have been unattributable.
+
+#### Dimensions 1–4, n=30, all seeks `ok`, `failed: 0`, `ineffective: 0`
+
+| Dimension | Result |
+|---|---|
+| Latency to a real state change | min 1.6 ms, **p50 6.45**, p95 10.21, p99 10.58, **max 10.7 ms** |
+| Accuracy \|reported − target\| | **0 ms on 29/30**, 1 ms on the remaining one |
+| Effectiveness | advance 2096–2184 ms across 29 intervals — playback continues ~1:1 from the new position |
+| Variance | tail flat; no outlier beyond 10.7 ms |
+
+**Provenance — read this before quoting the numbers.** The tab was closed before
+`state.seekSamples` was exported, so the probe's own per-sample `accuracyErrorMs` and `advanceRatio`
+fields are **gone**. The table above was **derived by the architect from the logged
+`player_state_changed` events and per-seek lines** in the console transcript: accuracy from the state
+event's reported position against `targetMs`, effectiveness from each seek's `targetMs` against the
+next seek's `oldPositionMs` over the fixed inter-seek gap. Same quantities, reconstructed
+independently — not the probe's retained array. Latency is the probe's own `latencyMs`, logged per
+seek, so that column is first-hand.
+
+#### Findings beyond the contract
+
+1. **The SDK emits no periodic tick.** `measureBaselineCadence()` observed **0 events in 4000 ms** of
+   undisturbed playback — `player_state_changed` fires on real changes only. This is precisely the
+   case the reviewer's **S1** fix anticipated: under the pre-S1 code every sample's `advanceRatio`
+   would have been `null`, coerced to `effective: false`, and the run would have reported
+   `ineffective: 30` — which the README's own table reads as "playback stalls afterward, a real
+   precision problem". The block would have produced a **false precision failure** on a burned token.
+   Bears on group 7: **TabSpot cannot rely on the SDK to volunteer position; it must poll.**
+2. **Seeking works with the tab backgrounded.** Seeks 2–5 executed normally at
+   `visibilityState=hidden` (the Product Owner had switched away to copy the next command). Combined
+   with `FINDINGS-1C.md`'s measurement that hidden playback runs 1:1, the visibility constraint that
+   killed option A does not apply to this mechanism at all.
+3. **`activateDevice()` needed a second call.** The first `PUT /me/player` returned 204 and
+   `confirmActiveDevice()` still reported `is_active=false`; a second call confirmed `is_active=true`.
+   **The 204 is not proof of transfer** — exactly the Connect-routing trap `FINDINGS-1C.md` recorded.
+   The probe's independent `is_active` confirmation (which exceeded the brief) caught it, and
+   `showStartButton()`'s guard refused to start until it was genuinely active. Group 4 must treat
+   device activation as *confirm, then retry*, never fire-and-forget.
+4. **`EPOCH CHECK: |playerState.timestamp - Date.now()| = 1ms`** — B6's correction rests on solid
+   ground, now verified rather than assumed.
+5. **The SDK reports a stale prior state before playback starts** (`track="Orphan Town"`,
+   `paused=true`, unchanged position across many events). Group 4 must not read the first state as
+   current.
+
+#### Task 1.7 — confirmed by the Product Owner
+
+The external pitch shifter's **Tab Capture** mode was exercised against the **SDK's** audio in the UG
+tab page: transposition worked, and the Product Owner confirms **timing held with no audible drift**.
+All three clauses of 1.7 satisfied — shifts the SDK's audio, preserves timing, coexists with TabSpot
+driving the page. **ADR-0004's division of labour stands: TabSpot processes no audio.**
+
+**1.6 and 1.7 ticked on the Product Owner's confirmation. → block 1D (1.8).**
+
 ## NEXT
+
 
 **Resume point: task 1.6 (re-aimed). Brief a new block 1C against ADR-0004.**
 Branch `change/add-spotify-playalong`, working tree **clean**, 5/46 ticked, 3 commits, **none pushed**
