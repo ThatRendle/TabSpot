@@ -4291,7 +4291,7 @@ build/test/check` as *absent* rather than passing. Task 2.1 is what makes those 
 ## NEXT
 
 **Resume point: task 2.1 — group 2, project setup. Group 1 is complete and closed.**
-Branch `change/add-spotify-playalong`, working tree clean, **8/46 ticked**, 6 commits, **none pushed**.
+Branch `change/add-spotify-playalong`, working tree clean, **8/46 ticked**, 7 commits, **none pushed** (through `621c46f`).
 No background agents running. This repo has **no `supervisor` role** — only `worker` and `reviewer` —
 so there is no section-level approval gate to check.
 
