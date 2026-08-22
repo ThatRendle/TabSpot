@@ -7772,7 +7772,7 @@ lost evenings into minutes. The reviewer's mutation battery now treats degrading
 ## NEXT
 
 **Resume point: block 3C — task 3.4, re-done. Its mechanism was refuted by the live run.**
-Branch `change/add-spotify-playalong`, working tree clean, **15/46 ticked**, 12 commits, **none pushed**.
+Branch `change/add-spotify-playalong`, working tree clean, **15/46 ticked**, **16 commits ahead of `main`, none pushed** (no upstream set).
 No background agents running. No `supervisor` role in this repo — only `worker` and `reviewer`.
 
 ### Closed
