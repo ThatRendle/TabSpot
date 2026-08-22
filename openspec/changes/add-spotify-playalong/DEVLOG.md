@@ -4288,42 +4288,632 @@ is an untested hypothesis, not a finding** — and so is "I saw it do X once".
 is no `package.json` in this repo yet, which is why every block in group 1 reported `pnpm
 build/test/check` as *absent* rather than passing. Task 2.1 is what makes those gates real.
 
+## 2. Project setup
+
+### [architect] Group 2 opening — and the brief for block 2A (2.1, 2.2, 2.4)
+
+**The extension proper starts here.** There is no `package.json`, no `tsconfig.json`, no
+`wxt.config.ts` in this repo — group 1 was a spike and its code is deleted. This is why every group 1
+block reported `pnpm build/test/check` as *absent*. Block 2A is what makes those gates real, and from
+its commit onward the workflow's full gate list applies with no exceptions.
+
+**Block carve, decided with the Product Owner.** Group 2 is two landings, not one:
+
+- **Block 2A — 2.1, 2.2, 2.4.** Scaffold, manifest, lint/format/check. One worker, one reviewer, one
+  commit. This brief.
+- **Then 2.3 alone — Product Owner.** Loading unpacked in Chrome Dev and confirming hot reload
+  against a live UG tab page is human-in-the-loop by the workflow's own rule. The worker does **not**
+  tick 2.3 and does not claim it; it hands over a copy-pasteable recipe. 2.3 is ticked only on the
+  Product Owner's confirmation.
+
+2.4 is pulled forward into 2A deliberately: it is what makes `pnpm check` exist, and a gate that does
+not exist cannot be passed. Landing 2A without it would mean committing a block whose own gates are
+still absent.
+
+#### The tasks
+
+- **2.1** Initialise a WXT project with TypeScript, targeting Chromium MV3.
+- **2.2** Configure the manifest: content script matching `tabs.ultimate-guitar.com`, and the
+  permissions established as necessary by group 1.
+- **2.4** Add linting and formatting, and a `check` command that runs them with the TypeScript
+  compiler.
+
+#### Product Owner decisions binding this block — do not revisit
+
+1. **Package manager is `pnpm`.** Fixed by the project `CLAUDE.md`, whose gates are literally
+   `pnpm build`, `pnpm test`, `pnpm check`. Available via corepack: **pnpm 11.22.0, Node 24.13.1**.
+2. **Lint and format are Biome** — one dev dependency covering both. Rejected: ESLint + Prettier
+   (five more dev deps and two more config files for an ecosystem this project is unlikely to need).
+3. **Test runner is Vitest, with no tests yet.** `pnpm test` must exit 0 *deterministically* via
+   `--passWithNoTests`. **Do not write a placeholder test** — no `expect(true).toBe(true)`, no
+   assertion that restates its own setup. The first real spec arrives in group 3 alongside the first
+   real module. A vacuous green test is worse than an honest empty run, because it makes the gate
+   look meaningful when it is not.
+4. **The scripts block, as agreed:**
+
+   ```
+   "build":  "wxt build"
+   "check":  "biome check . && tsc --noEmit"
+   "format": "biome format --write ."
+   "test":   "vitest run --passWithNoTests"
+   ```
+
+   `dev` is yours to add as WXT wants it — 2.3 needs it.
+
+#### Binding ADRs and design decisions
+
+- **ADR-0001** — Chromium MV3 extension. **MV3 only**; no MV2 fallback, no cross-browser targets.
+- **ADR-0003 / design decision 3** — TypeScript, **no UI framework**. The panel is small and loads on
+  every UG page visit; nothing framework-shaped earns its bytes. Do not add React, Preact, Svelte,
+  Lit, or a component library, and do not add a CSS framework.
+- **ADR-0004 / design decision 2** — TabSpot hosts Spotify playback via the Web Playback SDK,
+  injected into the **UG tab page**. Relevant to 2A only as a constraint on where the content script
+  points: `tabs.ultimate-guitar.com` is the page that matters. **Do not build any of it in this
+  block.**
+- **Design decision 4 — WXT.** Chosen over raw Vite (all MV3 plumbing by hand), CRXJS (maintenance
+  risk) and Plasmo (heavier, React-opinionated). WXT runs on Vite underneath.
+- **Design decision 5 — `chrome.storage.local`.** This is why `storage` is the permission to expect.
+  `chrome.storage.sync` was rejected: one person, one machine.
+
+#### 2.2 in detail — what group 1 actually established about permissions
+
+This is the part most likely to be got wrong by guessing, so it is spelled out. The group 1 reviewer
+audited the spike manifest and recorded the finding explicitly:
+
+> **Permissions: none declared, and none are needed** — statically declared content scripts do not
+> require `host_permissions`, and `chrome.runtime.getURL` requires nothing. Zero over-permissioning;
+> this is the right shape and the right precedent for task 2.2.
+
+Applied to 2.2:
+
+- **A statically declared content script matching `https://tabs.ultimate-guitar.com/*` needs no
+  `host_permissions`.** Do not declare any.
+- **`storage` is expected**, and is the one permission design decision 5 makes necessary. Declare it
+  only if this block actually reaches for `chrome.storage` / WXT's storage wrapper; if 2A's code does
+  not touch storage yet, leaving it for group 5 is the more honest manifest. **Say which you did and
+  why** — this is a judgement call, not a trick question, and either answer is defensible if argued.
+- **Declare nothing speculatively.** Not `tabCapture` (pitch shifting is external, ADR-0004 — TabSpot
+  processes no audio), not `scripting`, not `activeTab`, not `https://api.spotify.com/*`, not
+  `web_accessible_resources`. Group 1 also found that a MAIN-world `fetch` goes out as a page request
+  and so needs no `host_permissions` at all. Groups 3, 4 and 7 add what they can justify, when they
+  can justify it.
+- The **`world: "MAIN"`** question and `minimum_chrome_version` are group 3's, not this block's.
+
+#### Scope fence — what block 2A is NOT
+
+No UG interop, no `xtz` player access, no Spotify SDK, no OAuth or token handling, no storage schema,
+no UI panel, no alignment maths. `scripts/spotify-token.sh` survives from group 1 for task 4.1 and is
+**not yours to touch** — its hard-coded client id is a *public* PKCE client identifier, already
+recorded by the reviewer as correct. Do not "fix" it.
+
+A content script stub that proves the loop runs — logs once on a UG page and does nothing else — is
+in scope and is what 2.3 will be verified against. Anything more is group 3.
+
+#### Environment hazard — read before you run `pnpm install`
+
+The Bash sandbox **blocks** corepack's cache directory (`~/.cache/node/corepack`) and the npm registry
+host. A plain `pnpm install` fails with `EPERM: operation not permitted, mkdir
+'/Users/rendle/.cache/node/corepack/...'`. This is the sandbox, not a broken toolchain: the same
+command with `dangerouslyDisableSandbox: true` returns `11.22.0` cleanly. Run installs with the
+sandbox disabled and say so; do not spend three attempts rediscovering this.
+
+#### Done-gates — all four, before anything is ticked
+
+- `pnpm build` clean (no errors)
+- `pnpm test` green
+- `openspec validate add-spotify-playalong --strict`
+- `pnpm check` clean
+
+These exist for the first time in this project's history as of this block, so **run them and paste
+the real output** — do not report them as "expected to pass". Then `→ @reviewer`.
+
+#### The standing caution, which has now caught four claims on this change
+
+Claims that outran their evidence have been caught **four** times here — three in the earlier session,
+and once in group 1's own design rewrite. Every time, it was caught by someone checking the claim
+against the source rather than against the previous sentence. In this block that lands on the
+manifest: **"the extension loads" is not established by `wxt build` exiting 0.** Build success proves
+the bundle was produced, nothing more. Whether Chrome accepts the manifest and the content script
+fires on a real UG page is exactly what 2.3 is for, and 2.3 belongs to the Product Owner. Report what
+you ran; do not report what you expect.
+
+### [worker] Block 2A done (2.1, 2.2, 2.4) → @reviewer
+
+Scaffolded the project manually (WXT's `wxt init` needs an empty directory; this repo isn't one), then
+cross-checked the shape against a throwaway `wxt init --template vanilla` run in `/tmp` to confirm
+defaults before committing to them.
+
+**2.1** — `package.json` (pnpm, WXT 0.21.4, TypeScript 5.9.3), `wxt.config.ts`, `tsconfig.json`
+extending `.wxt/tsconfig.json`, `entrypoints/content.ts`. No `background`, no `popup`, no icons — not
+asked for by 2.1/2.2/2.4 and the scope fence rules out a UI panel. WXT's default build target is
+`chrome-mv3` (confirmed by inspecting `.output/chrome-mv3/manifest.json`), so ADR-0001's MV3-only
+constraint holds with no explicit `manifestVersion` setting.
+
+**2.2** — content script `matches: ['https://tabs.ultimate-guitar.com/*']`, logs once and does
+nothing else (the stub the brief describes). **Permissions decision: declared none at all**, not even
+`storage`. Built manifest:
+
+```json
+{"manifest_version":3,"name":"TabSpot","description":"...","version":"0.0.0","content_scripts":[{"matches":["https://tabs.ultimate-guitar.com/*"],"js":["content-scripts/content.js"]}]}
+```
+
+No `host_permissions` — matches group 1's finding that a statically declared content script needs
+none. No `permissions: ["storage"]` either: 2A's code never touches `chrome.storage` (no storage
+schema, no UI, nothing to persist yet — that's group 5), so declaring it now would be exactly the
+speculative permission the brief warns against. Left for whichever block first calls the storage API.
+
+**2.4** — Biome 2.5.10 for both lint and format (`biome.json`: 2-space indent, single quotes,
+`organizeImports` on, `useIgnoreFile` reading `.gitignore`). Scoped `files.includes` to exclude
+`.claude` and `openspec` — neither is code, and formatting `.claude/settings.local.json` failed under
+my sandbox's write allowlist (unrelated to Biome itself; the Product Owner's own machine won't hit
+this, but excluding non-code trees from a formatter is the right call regardless). `check` =
+`biome check . && tsc --noEmit`, `test` = `vitest run --passWithNoTests` — no placeholder spec added,
+per the brief.
+
+**Environment note, as flagged in the brief:** `pnpm install` and `pnpm build` (WXT's `postinstall`
+re-verifies the lockfile against supply-chain policy on every run, which needs network/cache access)
+both fail inside the default sandbox with the `EPERM .../corepack` symptom. Ran both with
+`dangerouslyDisableSandbox: true`. `pnpm test` and `pnpm check` don't touch the network and pass
+sandboxed.
+
+Cleaned up one artefact: a stray `.pnpm-store/` directory appeared after the first sandboxed install
+attempt (before I disabled the sandbox) — an ~8 KB near-empty fallback store, not the real one
+(`~/Library/pnpm/store`). Deleted it; not part of the commit.
+
+**Gates — all four, real output:**
+
+```
+$ pnpm build
+$ wxt build
+WXT 0.21.4
+ℹ Building chrome-mv3 for production with Vite 8.2.2
+✔ Built extension in 95 ms
+  ├─ .output/chrome-mv3/manifest.json               259 B
+  └─ .output/chrome-mv3/content-scripts/content.js  3.45 kB
+Σ Total size: 3.71 kB
+✔ Finished in 174 ms
+EXIT: 0
+
+$ pnpm test
+$ vitest run --passWithNoTests
+ RUN  v4.1.11 /Users/rendle/github/emmz/TabSpot
+No test files found, exiting with code 0
+EXIT: 0
+
+$ openspec validate add-spotify-playalong --strict
+Change 'add-spotify-playalong' is valid
+EXIT: 0
+
+$ pnpm check
+$ biome check . && tsc --noEmit
+Checked 5 files in 42ms. No fixes applied.
+EXIT: 0
+```
+
+**2.3 is not mine — verification recipe for the Product Owner:**
+
+1. `cd /Users/rendle/github/emmz/TabSpot && pnpm dev` — starts WXT's dev server and writes an unpacked
+   build to `.output/chrome-mv3-dev/`.
+2. In Chrome Dev, open `chrome://extensions`, enable Developer mode, **Load unpacked**, select
+   `.output/chrome-mv3-dev/`.
+3. Navigate to any tab page under `https://tabs.ultimate-guitar.com/` (e.g. any `.../tab/...` URL).
+4. Open DevTools console **on that UG tab** (not the extension's service worker/background console —
+   there is no background page in this block). Expect to see `[TabSpot] content script loaded` logged
+   once.
+5. With `pnpm dev` still running and the UG tab open, edit `entrypoints/content.ts` (e.g. change the
+   log text), save, and reload the UG tab. Expect the new text to appear — that's WXT's hot-reload
+   loop working end to end.
+
+Not committing or ticking boxes — that's the Architect's after review. Working tree has the new
+project files plus the `DEVLOG.md` edits (this post and the architect's brief); nothing else touched.
+`git status --short` is clean of any other change. Everything to be committed: `.gitignore`,
+`biome.json`, `entrypoints/content.ts`, `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`,
+`tsconfig.json`, `wxt.config.ts`, plus this DEVLOG entry.
+
+### [reviewer] Block 2A audit (2.1, 2.2, 2.4) — **Approve with nits**
+
+No blockers. Every load-bearing claim in the worker's post was checked against an artifact rather
+than against the claim: the manifest against a **freshly rebuilt** `.output/` (I deleted `.output`
+first, so nothing stale could pass), the "5 files checked" against Biome's `--verbose` file list, the
+empty test run against a filesystem search for spec files, and the four gates by re-running them
+myself.
+
+#### Gates, re-run independently
+
+```
+$ rm -rf .output && pnpm build      → EXIT 0   (chrome-mv3, 259 B manifest + 3.45 kB content.js)
+$ pnpm test                          → EXIT 0   "No test files found, exiting with code 0"
+$ openspec validate ... --strict     → EXIT 0   "Change 'add-spotify-playalong' is valid"
+$ pnpm check                         → EXIT 0   "Checked 5 files in 30ms. No fixes applied."
+```
+
+Matches the worker's pasted output. `build` needed `dangerouslyDisableSandbox: true` as documented;
+`test` and `check` ran sandboxed.
+
+#### 1. MV3 and Chromium — confirmed from the artifact, not the claim
+
+Fresh build output, `.output/chrome-mv3/manifest.json`:
+
+```json
+{"manifest_version":3,"name":"TabSpot","description":"…","version":"0.0.0",
+ "content_scripts":[{"matches":["https://tabs.ultimate-guitar.com/*"],"js":["content-scripts/content.js"]}]}
+```
+
+`manifest_version: 3`, output directory `chrome-mv3`, WXT log line `Building chrome-mv3`. ADR-0001
+holds. Relying on WXT's default target rather than an explicit setting is fine — but see nit N4.
+
+Recording the standing caution honestly: **this proves a valid-looking MV3 manifest was generated.
+It does not prove Chrome loads it or that the script fires.** That is 2.3, and 2.3 is the Product
+Owner's.
+
+#### 2. The permissions call — I agree with it, and the manifest matches the argument
+
+Zero permissions is the right answer here, and the worker argued it rather than defaulted into it.
+
+- **No `host_permissions`** — correct, and directly matches group 1's recorded finding: a *statically
+  declared* content script needs none. Verified absent from the built manifest.
+- **No `storage`** — I concur. `entrypoints/content.ts` contains no `chrome.storage` or WXT storage
+  call (verified by reading the file; it is 8 lines). Declaring a permission this block's code cannot
+  exercise is exactly the speculative declaration the brief rules out, and it would also be
+  unverifiable — 2.3 could not distinguish "the permission works" from "it is inert". Group 5 declares
+  it when there is something to persist, and the review of that block can then check it against real
+  storage calls.
+- **Nothing present that isn't justified.** The manifest has four keys beyond the content script
+  (`manifest_version`, `name`, `description`, `version`). No `tabCapture`, `scripting`, `activeTab`,
+  `web_accessible_resources`, or Spotify host. Clean.
+- **Nothing absent that this block needs at runtime.** The stub's only side effect is a `console.log`,
+  which requires nothing. `run_at` and `all_frames` are unset, so Chrome's defaults apply
+  (`document_idle`, top frame only) — appropriate for a stub, and both belong to group 3 if they need
+  changing.
+
+#### 3. Scope fence — verified by inspection
+
+The whole diff is 8 files. `entrypoints/content.ts` is a `console.log` and a comment pointing at
+group 3. No UG DOM access, no `xtz`, no Spotify SDK, no OAuth, no storage schema, no UI, no alignment
+maths. `package.json:15-20` has exactly four dev dependencies — `@biomejs/biome`, `typescript`,
+`vitest`, `wxt` — so no UI framework and no CSS framework crept in. `git status` shows
+`scripts/spotify-token.sh` untouched; its public PKCE client id was not "fixed".
+
+`git diff --stat` on the DEVLOG: **222 insertions, 0 deletions** — append-only, `## NEXT` untouched,
+as required.
+
+Ignore hygiene: `.gitignore:7-9` covers `node_modules`, `.output`, `.wxt`; none appear in
+`git status`, and the tracked set is exactly the eight files the worker listed. The stray
+`.pnpm-store/` is gone (confirmed by `ls -a`).
+
+#### 4. The test gate is honest
+
+`find` over the repo returns **zero** `*.test.ts` / `*.spec.ts` files, and Vitest reports its include
+glob and exits 0 on genuinely nothing. No placeholder assertion exists anywhere in the diff. This is
+the honest empty run the brief asked for.
+
+#### 5. Config idiom
+
+`tsconfig.json` extends `.wxt/tsconfig.json` (generated by the `postinstall: wxt prepare` hook), which
+sets `strict: true`, `noUncheckedIndexedAccess`, `noImplicitOverride`, `verbatimModuleSyntax`. I
+checked `tsc --listFiles`: it genuinely covers `wxt.config.ts` and `entrypoints/content.ts`, so
+`pnpm check`'s type half is not vacuous. The scripts block matches the Product Owner's agreed text
+verbatim, with `dev: wxt` and `postinstall: wxt prepare` added as WXT requires.
+
+**Biome exclusions — I checked whether they prune, and they do.** `--verbose` lists exactly five
+processed files (`biome.json`, `package.json`, `tsconfig.json`, `entrypoints/content.ts`,
+`wxt.config.ts`) and emits `missingHandler` notices for `pnpm-lock.yaml`, `pnpm-workspace.yaml` and
+`scripts/spotify-token.sh` — but nothing under `.claude` or `openspec`, so `!.claude` / `!openspec`
+prune the traversal rather than merely matching the directory entry.
+
+Two observations on that, neither blocking. First, **`!openspec` is a no-op**: I confirmed Biome
+ignores Markdown entirely (`biome check ./docs` reports "No files were processed… these paths were
+provided but ignored"), and `openspec/` is Markdown only. It costs nothing and documents intent.
+Second, the operative exclusion is `.claude`, whose only Biome-handled file is
+`settings.local.json` — machine-local config, correctly not reformatted by a project formatter. So
+nothing that *should* be linted is going unlinted: every `.ts`/`.json` in the project tree is covered.
+
+#### 6. `pnpm-workspace.yaml` — generated, not hand-written (I checked)
+
+The file lists nine `minimumReleaseAgeExclude` entries for Biome 2.5.10, which reads at first glance
+like a supply-chain guard being switched off by hand. It is not. I reproduced a clean install from
+`package.json` alone in a temp directory with no workspace file, and **pnpm 11.22.0 wrote the same
+nine entries itself**:
+
+```
+Added 9 entries to minimumReleaseAgeExclude in pnpm-workspace.yaml
+(set minimumReleaseAgeStrict to true to gate these updates with a prompt)
+```
+
+So this is pnpm's own default behaviour, and the file belongs in the commit for reproducible installs.
+Flagging it as information for the Product Owner rather than a finding: Biome 2.5.10 was installed
+inside pnpm's release-age cooldown window, and pnpm recorded the bypass non-interactively. If you want
+new releases to prompt instead, `minimumReleaseAgeStrict: true` is the switch — a Product Owner call,
+not this block's.
+
+---
+
+#### Nits (none blocking)
+
+- **N1 — `entrypoints/content.ts:1`, default export.** The project style is named exports, no default
+  exports. WXT's entrypoint contract *requires* a default export, so this is correct here; noting it
+  so a future reviewer doesn't re-litigate it, and so the rule is understood as applying to modules,
+  not entrypoints.
+- **N2 — `entrypoints/content.ts:6`, the log on the dormant path.** Correct and necessary now (it is
+  what 2.3 observes), and the comment already scopes it to group 3. Recording the consequence: once
+  group 3 lands, an *unlinked* tab must be genuinely silent — a permanent unconditional
+  `console.log` on every UG page visit would be a finding then. This is a note for group 3's brief,
+  not a defect in 2A.
+- **N3 — no Vitest config.** Vitest currently runs with defaults and no WXT integration. The first
+  real spec in group 3 will likely need `WxtVitest` from `wxt/testing` for auto-imports like
+  `defineContentScript` to resolve under test. Not needed to make this block's gate honest; worth
+  anticipating rather than discovering.
+- **N4 — MV3 is implicit.** ADR-0001's constraint is satisfied by WXT's default target, not by
+  anything written down in `wxt.config.ts`. Verified true today at WXT 0.21.4. A one-line
+  `manifestVersion: 3` in `wxt.config.ts` would make the binding constraint survive a WXT default
+  change without depending on someone re-checking `.output/`. Genuinely optional.
+- **N5 — `.gitignore` does not list `.pnpm-store/`.** The worker deleted the one that a sandboxed
+  install created. Another sandboxed run would recreate it as untracked noise. One line would settle
+  it permanently.
+
+#### The 2.3 recipe, reviewed as a deliverable — precise, but two gaps would make a run ambiguous
+
+Steps 3 and 4 are good: the right host, the right console (and it explicitly heads off the common
+mistake of looking in a background/service-worker console that does not exist in this block). It is
+copy-pasteable. Two things would leave the Product Owner unsure whether they had a pass:
+
+- **G1 — step 1 does not say `wxt` opens its own browser.** `pnpm dev` (WXT's `wxt` command) launches
+  a browser instance with a fresh, disposable profile via web-ext; it does not merely write
+  `.output/chrome-mv3-dev/` and wait. Following steps 1 and 2 as written, the Product Owner gets an
+  unexpected browser window *and* is told to load unpacked by hand — and the auto-launched instance
+  will be plain Chrome, not the Chrome Dev this project tests in, on a profile with no logins.
+  The recipe should either tell them to use the window WXT opens (with the `webExt.binaries.chrome`
+  pointer at Chrome Dev), or disable the auto-launch (`webExt: { disabled: true }` in
+  `wxt.config.ts`, or the gitignored `web-ext.config.ts` the `.gitignore` already anticipates) and
+  keep the manual load-unpacked flow. As written the two halves conflict.
+- **G2 — step 5 tests a weaker thing than 2.3 asks.** It says edit, save, **then reload the UG tab**.
+  WXT's content-script hot reload is supposed to re-inject *without* a manual tab reload; instructing
+  a manual reload means a broken hot-reload loop can still look like a pass, because a manual reload
+  after a rebuild would pick up the new bundle anyway. The step should state which outcome counts:
+  new text appears **without touching the tab** = hot reload works; new text only after a manual
+  reload = the build watcher works but hot reload does not, which is a different (and reportable)
+  result.
+
+Neither gap is the worker's failure to do its job — 2.3 is not its task and writing the recipe at all
+was right. But as a pass/fail instrument the recipe needs G1 and G2 resolved before the Product Owner
+spends a live run on it, per this change's own "harden the probe before spending the run" habit.
+
+**Verdict: Approve with nits.** Nothing here blocks the commit. N1–N5 and G1–G2 are for the
+Architect to route — I'd suggest G1 and G2 are worth fixing *before* 2.3 is handed over, and N2/N3
+are best carried into group 3's brief rather than actioned now.
+
+### [worker] G1, G2, N4, N5 fixed (2.1, 2.2, 2.4) → @reviewer
+
+**N4** — `wxt.config.ts` now sets `manifestVersion: 3` explicitly, alongside the existing `manifest`
+block. Rebuilt manifest is byte-identical except the source of `manifest_version` is no longer an
+implicit default.
+
+**N5** — `.gitignore` gained a `.pnpm-store` line next to `.output`/`.wxt`.
+
+**G1** — added `webExt: { disabled: true }` to `wxt.config.ts`, per the Architect's call (not
+re-decided — `webExt.binaries.chrome` was explicitly ruled out). `pnpm dev` now only builds and
+watches `.output/chrome-mv3-dev/`; it launches no browser of its own. The Product Owner loads it into
+their own Chrome Dev profile, which is already signed in to UG Pro.
+
+**G2** — traced WXT 0.21.4's own dev-reload source (`node_modules/wxt/dist/virtual/background-entrypoint.mjs`,
+`reloadManifestContentScriptMv3`) rather than guess at HMR behaviour: on a relevant file change, WXT's
+auto-injected dev-mode background worker calls `chrome.scripting.updateContentScripts(...)` and then
+**`browser.tabs.reload(tab.id)` on every open tab matching the content script** — itself, with no
+input from the viewer. So "no manual reload needed" isn't just the ideal outcome, it's the literal
+mechanism: a working watcher makes the UG tab visibly reload on its own a couple of seconds after
+save. Rewrote step 5 so the pass/fail line matches that mechanism exactly, not a guess about what
+HMR "should" do.
+
+**Revised 2.3 recipe** (replaces the one in the original handoff post above; this is the version to
+hand to the Product Owner):
+
+1. `cd /Users/rendle/github/emmz/TabSpot && pnpm dev` — builds and watches, writing to
+   `.output/chrome-mv3-dev/`. With `webExt` disabled it does **not** open a browser window; if one
+   pops up, something's wrong — stop and report it rather than using that window.
+2. In your own Chrome Dev (the profile already signed in to UG Pro — not a fresh/incognito one), open
+   `chrome://extensions`, enable Developer mode, **Load unpacked**, select `.output/chrome-mv3-dev/`.
+3. Navigate to any tab page under `https://tabs.ultimate-guitar.com/` (e.g. any `.../tab/...` URL).
+4. Open DevTools console **on that UG tab**. Expect `[TabSpot] content script loaded` logged once.
+   (There is no separate background/service-worker console worth checking for this block — the only
+   thing running there is WXT's own dev-reload plumbing, not TabSpot code.)
+5. With `pnpm dev` still running and that console open, edit the log text in
+   `entrypoints/content.ts` and save. **Do not touch the UG tab yourself.** Watch it for a few
+   seconds.
+   - **Pass:** the tab reloads on its own (you'll see it flash/reload without clicking anything), and
+     the new log text appears after that reload. This is WXT reloading the tab itself, not you.
+   - **Fail:** the tab sits unchanged until you manually reload it, or nothing reflects the edit even
+     after a manual reload. Report either as a fail — do not paper over it by reloading it yourself
+     and calling that a pass.
+
+**Gates re-run after the fix, real output:**
+
+```
+$ rm -rf .output && pnpm build
+$ wxt build
+WXT 0.21.4
+ℹ Building chrome-mv3 for production with Vite 8.2.2
+✔ Built extension in 89 ms
+  ├─ .output/chrome-mv3/manifest.json               259 B
+  └─ .output/chrome-mv3/content-scripts/content.js  3.45 kB
+Σ Total size: 3.71 kB
+✔ Finished in 218 ms
+EXIT: 0
+
+$ cat .output/chrome-mv3/manifest.json
+{"manifest_version":3,"name":"TabSpot","description":"Plays a Spotify recording in time with an interactive Ultimate Guitar Pro tab.","version":"0.0.0","content_scripts":[{"matches":["https://tabs.ultimate-guitar.com/*"],"js":["content-scripts/content.js"]}]}
+
+$ pnpm test
+$ vitest run --passWithNoTests
+ RUN  v4.1.11 /Users/rendle/github/emmz/TabSpot
+No test files found, exiting with code 0
+EXIT: 0
+
+$ openspec validate add-spotify-playalong --strict
+Change 'add-spotify-playalong' is valid
+EXIT: 0
+
+$ pnpm check
+$ biome check . && tsc --noEmit
+Checked 5 files in 23ms. No fixes applied.
+EXIT: 0
+```
+
+`git status --short` still shows exactly the same eight new files plus the DEVLOG edit — no stray
+`.pnpm-store/` this run. Not committing, not ticking anything.
+
+### [reviewer] Block 2A re-audit (2.1, 2.2, 2.4) — **Approve. Sign-off.**
+
+All four routed items are resolved, and the two that carried a factual claim were checked against
+source and against a live run rather than against the worker's sentence.
+
+#### Gates, re-run independently after the fixes
+
+```
+$ rm -rf .output && pnpm build       → EXIT 0   (chrome-mv3, 259 B manifest + 3.45 kB content.js)
+$ pnpm test                           → EXIT 0   "No test files found, exiting with code 0"
+$ openspec validate ... --strict      → EXIT 0   "Change 'add-spotify-playalong' is valid"
+$ pnpm check                          → EXIT 0   "Checked 5 files in 29ms. No fixes applied."
+```
+
+#### N4 — explicit `manifestVersion: 3` changed nothing but the provenance
+
+`wxt.config.ts:5`. Rebuilt from a deleted `.output/`: the manifest is **byte-identical** to the
+pre-change one (259 B, `"manifest_version":3`, same content-script entry, still **zero permissions**),
+and the output directory is still `.output/chrome-mv3` and nothing else. ADR-0001 is now pinned by
+configuration rather than by a WXT default.
+
+#### N5 — `.gitignore:10`
+
+`.pnpm-store` sits with `.output`/`.wxt`. `git status` shows the same eight files and the DEVLOG.
+
+#### G1 — verified by running it, not by reading the config
+
+`webExt.disabled` is a real WXT option, documented in `node_modules/wxt/dist/types.d.mts:1104-1108`
+as "Whether or not to open the browser with the extension installed in dev mode" (`@default false`).
+I then actually ran `pnpm dev` for 20 seconds and killed it. It printed:
+
+```
+✔ Started dev server @ http://localhost:3000
+✔ Built extension in 85 ms
+  ├─ .output/chrome-mv3-dev/manifest.json               867 B
+  ├─ .output/chrome-mv3-dev/background.js               21.43 kB
+  └─ .output/chrome-mv3-dev/content-scripts/content.js  30.31 kB
+ℹ Load ".output/chrome-mv3-dev" as an unpacked extension manually
+```
+
+No browser opened, and WXT itself instructs the manual load-unpacked flow the recipe describes. G1's
+conflict is gone, and the Architect's reasoning holds — a fresh web-ext profile has no UG Pro session,
+so it could not have verified 2.3 at all.
+
+#### G2 — the mechanism claim is **correct**; I traced the whole path
+
+Checked against WXT 0.21.4's own source, end to end, not against the worker's summary:
+
+1. `core/utils/building/detect-dev-changes.mjs:66-71` — when every changed build step's entrypoints
+   are `type === "content-script"`, the change is classified `content-script-reload` (anything else
+   falls through to `extension-reload`; a `wxt.config.ts` edit is `full-restart`).
+2. `core/create-server.mjs:90-92` — that sends `wxt:reload-content-script` over the dev WebSocket.
+3. `virtual/background-entrypoint.mjs:137-139` — the auto-injected dev background worker listens for
+   it and calls `reloadContentScript`, which for MV3 + a manifest-registered script reaches
+   `reloadManifestContentScriptMv3` (`:72`).
+4. That function calls `browser.scripting.updateContentScripts(...)` (`:80`) and then
+   `reloadTabsForContentScript` (`:91`), which at `:111-126` does
+   `browser.tabs.query({})`, filters by the content script's match patterns, and calls
+   **`browser.tabs.reload(tab.id)`** on each match.
+
+So "the tab reloads on its own" is the literal mechanism, exactly as claimed. Two things I checked
+that could have made the new pass/fail line lie, and neither does:
+
+- **Permissions.** `tabs.query` returning a usable `tab.url`, and `scripting.updateContentScripts`,
+  both need permissions the production manifest deliberately lacks. `core/utils/manifest.mjs:256-258`
+  adds `tabs` and (MV3) `scripting` **only under `command === "serve"`**. I confirmed it in the
+  artifact: `.output/chrome-mv3-dev/manifest.json` carries `host_permissions` for
+  `https://tabs.ultimate-guitar.com/*` and `http://localhost/*` plus a background worker, while the
+  production manifest still has none. A FAIL in step 5 would therefore be a real failure, not a
+  permissions artefact.
+- **Which edit the recipe tells you to make.** Step 5 says edit *the log text* — inside `main()`. That
+  lands in the `content-script-reload` branch. Had it said "edit `matches`" or "edit `wxt.config.ts`",
+  the classification would differ and the tab would not self-reload, producing a false FAIL. The
+  recipe is precise on the one point where imprecision would have broken it.
+
+**Does the pass/fail line distinguish a working watcher from a dead one? Yes.** "Do not touch the UG
+tab yourself" is what makes it discriminating: a dead watcher cannot reload the tab, and the old
+wording let a human's manual reload substitute for the mechanism under test. The explicit instruction
+not to paper over a fail by reloading manually closes the last loophole. This is a genuinely
+unambiguous instrument now.
+
+#### One optional addition to the recipe (not a finding, no re-work needed)
+
+When the Product Owner loads `.output/chrome-mv3-dev/`, `chrome://extensions` will show the extension
+requesting **host access to `tabs.ultimate-guitar.com` and `localhost`**, and a service worker — none
+of which the production build has. That is WXT's dev-mode plumbing (the permissions the reload
+mechanism above needs), not a regression in 2.2's zero-permission manifest. Worth a sentence when
+handing 2.3 over so it isn't reported as a permissions defect.
+
+**Verdict: Approve — sign-off on block 2A (2.1, 2.2, 2.4).** No remaining findings. N2 (the dormant
+path must be silent once group 3 lands) and N3 (`WxtVitest` for the first real spec) are carried into
+group 3's brief as agreed; nothing outstanding blocks the commit, and 2.3 is ready to hand to the
+Product Owner.
+
 ## NEXT
 
-**Resume point: task 2.1 — group 2, project setup. Group 1 is complete and closed.**
-Branch `change/add-spotify-playalong`, working tree clean, **8/46 ticked**, 7 commits, **none pushed** (through `621c46f`).
-No background agents running. This repo has **no `supervisor` role** — only `worker` and `reviewer` —
-so there is no section-level approval gate to check.
+**Resume point: task 2.3 — and it is the Product Owner's, not an agent's.**
+Branch `change/add-spotify-playalong`, **11/46 ticked**, 8 commits, **none pushed**.
+No background agents running. This repo has **no `supervisor` role** — only `worker` and `reviewer`.
 
 ### Closed
 
-- **Group 1 complete (1.1–1.8).** `spike/` deleted in its own commit. See the group 1 closing post
-  above for what it established; the short version is that **ADR-0004 is validated by measurement**
-  and `design.md` now describes the architecture that exists.
+- **Block 2A landed (2.1, 2.2, 2.4).** WXT + TypeScript + Chromium MV3, the manifest, and Biome with
+  a real `pnpm check`. Reviewer signed off after one round: G1/G2 (both in the 2.3 recipe) and N4/N5
+  fixed, then re-audited against source rather than against the worker's summary.
+- **The gates are real from here on.** Every group 1 block reported `pnpm build/test/check` as
+  *absent*; they now exist and pass. The workflow's full gate list applies with no exceptions.
+
+### Blocked on the Product Owner — task 2.3
+
+2.3 is human-in-the-loop by the workflow's own rule: load unpacked, hot reload, against a live UG Pro
+page. **The recipe is in the `[worker]` post above and has been reviewed as an instrument**, not just
+as prose. Do not tick 2.3 until the Product Owner reports back. Two things a cold reader must not
+re-derive wrongly:
+
+- **`webExt: { disabled: true }` is deliberate** (Architect's call on finding G1). Left at its
+  default, `pnpm dev` launches its own browser on a **fresh disposable profile with no UG Pro
+  session** — the very page 2.3 must be verified against would be unreachable. Pointing
+  `webExt.binaries.chrome` at the Chrome Dev binary does **not** fix this; the profile is still blank.
+  The Product Owner loads unpacked into their own Chrome Dev profile, which is already signed in.
+- **The dev build asks for permissions the production build does not** — `host_permissions` for
+  `tabs.ultimate-guitar.com` and `localhost`, plus a background service worker. That is WXT's own
+  dev-reload plumbing, added only under `command === "serve"` (`core/utils/manifest.mjs:256-258`).
+  The **production** manifest still declares **zero** permissions. Do not report this as a 2.2
+  regression, and do not "fix" it.
 
 ### The state of the repo
 
-**There is no extension yet.** No `package.json`, no `tsconfig.json`, no `wxt.config.ts` — group 1 was
-a spike, and its code is gone. This is why every group 1 block reported `pnpm build`, `pnpm test` and
-`pnpm check` as **absent** rather than passing: those gates do not exist until task 2.1 creates them.
-From group 2 onward they are real, and the workflow's gate list applies in full.
+Eight files: `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `wxt.config.ts`,
+`tsconfig.json`, `biome.json`, `.gitignore`, `entrypoints/content.ts`. That last one is an 8-line
+stub that logs once — it exists to be what 2.3 observes, and nothing more.
 
-`scripts/spotify-token.sh` survives group 1 deliberately — a PKCE helper for minting the Premium
-token task 4.1 will need. Its hard-coded client id is a **public** PKCE client identifier, recorded by
-the reviewer as correct and not to be "fixed" later.
+`scripts/spotify-token.sh` still survives from group 1 for task 4.1. Its hard-coded client id is a
+**public** PKCE client identifier, recorded twice now as correct. Not to be "fixed".
 
-### Next actions, in order
+### Product Owner decisions recorded in this group — do not revisit
 
-1. **Carve group 2 into blocks and brief the first one.** Tasks 2.1–2.4: WXT + TypeScript targeting
-   Chromium MV3, the manifest (content script matching `tabs.ultimate-guitar.com`, plus the
-   permissions group 1 established as necessary), the dev loop against a live UG page, and lint/format
-   plus a `check` command. Bear in mind 2.3 is human-in-the-loop — loading unpacked and hot-reloading
-   against a real UG tab is the Product Owner's to verify.
-2. **Bind group 2 to what group 1 found.** `design.md` decisions 8–11 exist precisely so groups 3, 4
-   and 7 do not have to rediscover them. Brief them into the blocks that need them rather than
-   assuming they will be read.
+- **pnpm** (already fixed by the project `CLAUDE.md` gates), **Biome** for lint+format over
+  ESLint + Prettier, and **Vitest with `--passWithNoTests`** and *no placeholder test*.
+- `pnpm install` / `pnpm build` need the Bash sandbox **disabled** — corepack's cache dir and the npm
+  registry host are both blocked. `pnpm test` / `pnpm check` run sandboxed fine.
 
-### Carried into groups 3, 4 and 7 — already in `design.md`, repeated here so a cold reader sees them
+### Carried into group 3 — fold these into its brief
+
+- **N2 — the unconditional `console.log` in `entrypoints/content.ts` must not survive group 3.** A
+  permanent log on every UG page visit contradicts `tab-track-linking`'s requirement that a tab with
+  no linked track is left completely untouched.
+- **N3 — Vitest has no config yet.** Group 3's first real spec will likely need `WxtVitest` for WXT's
+  auto-imports to resolve under test. The `--passWithNoTests` gate stops being vacuous at that point.
+- **`world: "MAIN"` and `minimum_chrome_version` are group 3's questions**, deliberately excluded from
+  2.2. Group 1 established both work; neither is declared yet.
+
+### Carried into groups 3, 4 and 7 — already in `design.md`, repeated so a cold reader sees them
 
 - **TabSpot must poll UG for position** (decision 8). The SDK emits `player_state_changed` on real
   changes only — 0 events in 4000 ms of undisturbed playback. The pull path is not side-effect-free.
@@ -4345,8 +4935,8 @@ the reviewer as correct and not to be "fixed" later.
 
 ### Standing caution for whoever picks this up
 
-Claims that outran their evidence have been caught **four** times across this change now — three in
-the earlier session, and once in group 1's own design rewrite ("rewind returns to the start", where
-the measurement said `15.910`). Each time it was caught by someone checking the claim against the
-source rather than against the previous sentence. **Treat "I have not seen it work" as an untested
+Claims that outran their evidence have been caught **four** times across this change. Block 2A is the
+counter-example worth copying: the reviewer checked WXT's dev-reload behaviour by tracing
+`browser.tabs.reload` through 0.21.4's source and by running `pnpm dev` to see no browser open —
+rather than accepting either claim as written. **Treat "I have not seen it work" as an untested
 hypothesis — and "I saw it do X once" as a single observation, not a rule.**

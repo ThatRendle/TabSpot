@@ -22,11 +22,11 @@ If group 1 cannot be completed, stop and revisit `design.md` — TabSpot needs a
 
 ## 2. Project setup
 
-- [ ] 2.1 Initialise a WXT project with TypeScript, targeting Chromium MV3
-- [ ] 2.2 Configure the manifest: content script matching `tabs.ultimate-guitar.com`, and the
+- [x] 2.1 Initialise a WXT project with TypeScript, targeting Chromium MV3
+- [x] 2.2 Configure the manifest: content script matching `tabs.ultimate-guitar.com`, and the
       permissions established as necessary by group 1
 - [ ] 2.3 Verify the development loop — build, load unpacked, hot reload against a live UG tab page
-- [ ] 2.4 Add linting and formatting, and a check command that runs them with the TypeScript compiler
+- [x] 2.4 Add linting and formatting, and a check command that runs them with the TypeScript compiler
 
 ## 3. UG interop module
 
