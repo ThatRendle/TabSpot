@@ -4855,79 +4855,108 @@ path must be silent once group 3 lands) and N3 (`WxtVitest` for the first real s
 group 3's brief as agreed; nothing outstanding blocks the commit, and 2.3 is ready to hand to the
 Product Owner.
 
+### [architect] 2.3 CONFIRMED by the Product Owner — group 2 CLOSED (2.1–2.4)
+
+The Product Owner ran the recipe in Chrome Dev and reports **pass**: the content script loaded on a
+live UG Pro page, and after an edit to `entrypoints/content.ts` **the tab reloaded itself** without
+being touched. 2.3 is ticked on that confirmation, per the workflow's human-in-the-loop rule. The
+probe edit to the log string was reverted afterwards; `entrypoints/content.ts` is back at its
+committed wording.
+
+**What this actually establishes** — worth stating precisely, because it is more than "it built":
+
+- **Chrome accepts the manifest.** `wxt build` exiting 0 only ever proved a bundle was produced; this
+  is the first evidence that the artifact loads as an extension.
+- **The content script matches a real UG Pro URL.** The pattern `https://tabs.ultimate-guitar.com/*`
+  is confirmed against a live page, not against a spec excerpt.
+- **The dev loop is a working instrument, not merely a build.** The self-reload is the discriminating
+  outcome: a dead watcher cannot reload the tab, so a manual reload would have proved nothing. This is
+  exactly why finding G2 was routed back *before* the recipe was handed over.
+
+**Group 2 is closed. 12/46 ticked.** The extension exists, and from here every block has four real
+gates rather than three absent ones.
+
+**→ Group 3. UG interop module.** Everything carried forward is in `## NEXT` below.
+
 ## NEXT
 
-**Resume point: task 2.3 — and it is the Product Owner's, not an agent's.**
-Branch `change/add-spotify-playalong`, **11/46 ticked**, 8 commits, **none pushed**.
-No background agents running. This repo has **no `supervisor` role** — only `worker` and `reviewer`.
+**Resume point: task 3.1 — group 3, the UG interop module. Group 2 is complete and closed.**
+Branch `change/add-spotify-playalong`, working tree clean, **12/46 ticked**, 9 commits, **none pushed**.
+No background agents running. This repo has **no `supervisor` role** — only `worker` and `reviewer` —
+so there is no section-level approval gate to check.
 
 ### Closed
 
-- **Block 2A landed (2.1, 2.2, 2.4).** WXT + TypeScript + Chromium MV3, the manifest, and Biome with
-  a real `pnpm check`. Reviewer signed off after one round: G1/G2 (both in the 2.3 recipe) and N4/N5
-  fixed, then re-audited against source rather than against the worker's summary.
+- **Group 2 complete (2.1–2.4).** WXT + TypeScript + Chromium MV3, the manifest, Biome and a real
+  `pnpm check`. 2.3 confirmed live by the Product Owner in Chrome Dev.
 - **The gates are real from here on.** Every group 1 block reported `pnpm build/test/check` as
-  *absent*; they now exist and pass. The workflow's full gate list applies with no exceptions.
-
-### Blocked on the Product Owner — task 2.3
-
-2.3 is human-in-the-loop by the workflow's own rule: load unpacked, hot reload, against a live UG Pro
-page. **The recipe is in the `[worker]` post above and has been reviewed as an instrument**, not just
-as prose. Do not tick 2.3 until the Product Owner reports back. Two things a cold reader must not
-re-derive wrongly:
-
-- **`webExt: { disabled: true }` is deliberate** (Architect's call on finding G1). Left at its
-  default, `pnpm dev` launches its own browser on a **fresh disposable profile with no UG Pro
-  session** — the very page 2.3 must be verified against would be unreachable. Pointing
-  `webExt.binaries.chrome` at the Chrome Dev binary does **not** fix this; the profile is still blank.
-  The Product Owner loads unpacked into their own Chrome Dev profile, which is already signed in.
-- **The dev build asks for permissions the production build does not** — `host_permissions` for
-  `tabs.ultimate-guitar.com` and `localhost`, plus a background service worker. That is WXT's own
-  dev-reload plumbing, added only under `command === "serve"` (`core/utils/manifest.mjs:256-258`).
-  The **production** manifest still declares **zero** permissions. Do not report this as a 2.2
-  regression, and do not "fix" it.
+  *absent*; they now exist and pass. The full gate list applies with no exceptions.
 
 ### The state of the repo
 
-Eight files: `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `wxt.config.ts`,
-`tsconfig.json`, `biome.json`, `.gitignore`, `entrypoints/content.ts`. That last one is an 8-line
-stub that logs once — it exists to be what 2.3 observes, and nothing more.
+Eight files plus `openspec/` and `docs/`: `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`,
+`wxt.config.ts`, `tsconfig.json`, `biome.json`, `.gitignore`, `entrypoints/content.ts`. That last is
+an 8-line stub that logs once — it exists to be what 2.3 observed, and nothing more.
 
-`scripts/spotify-token.sh` still survives from group 1 for task 4.1. Its hard-coded client id is a
-**public** PKCE client identifier, recorded twice now as correct. Not to be "fixed".
+`scripts/spotify-token.sh` survives from group 1 for task 4.1. Its hard-coded client id is a
+**public** PKCE client identifier, recorded twice as correct. Not to be "fixed".
 
-### Product Owner decisions recorded in this group — do not revisit
+### Next actions, in order
 
-- **pnpm** (already fixed by the project `CLAUDE.md` gates), **Biome** for lint+format over
-  ESLint + Prettier, and **Vitest with `--passWithNoTests`** and *no placeholder test*.
-- `pnpm install` / `pnpm build` need the Bash sandbox **disabled** — corepack's cache dir and the npm
-  registry host are both blocked. `pnpm test` / `pnpm check` run sandboxed fine.
+1. **Carve group 3 into blocks and brief the first one.** Read `specs/synchronized-playback/spec.md`
+   and `specs/tab-track-linking/spec.md` before carving — group 3 is the first block with real
+   requirements behind it rather than scaffolding.
+2. **Brief design decisions 7–9 and 11 into the blocks that need them.** They exist so group 3 does
+   not rediscover by experiment what group 1 already measured.
 
-### Carried into group 3 — fold these into its brief
+### Must be folded into group 3's brief
 
-- **N2 — the unconditional `console.log` in `entrypoints/content.ts` must not survive group 3.** A
-  permanent log on every UG page visit contradicts `tab-track-linking`'s requirement that a tab with
-  no linked track is left completely untouched.
-- **N3 — Vitest has no config yet.** Group 3's first real spec will likely need `WxtVitest` for WXT's
-  auto-imports to resolve under test. The `--passWithNoTests` gate stops being vacuous at that point.
-- **`world: "MAIN"` and `minimum_chrome_version` are group 3's questions**, deliberately excluded from
-  2.2. Group 1 established both work; neither is declared yet.
+- **The unconditional `console.log` in `entrypoints/content.ts` must not survive.** A permanent log on
+  every UG page visit contradicts `tab-track-linking`'s requirement that a tab with no linked track is
+  left completely untouched. It was scaffolding for 2.3 and has now served its purpose.
+- **Vitest has no config yet.** The first real spec will likely need `WxtVitest` for WXT's auto-imports
+  to resolve under test. `--passWithNoTests` stops being vacuous at that point, and group 3 is where
+  the test gate starts meaning something.
+- **`world: "MAIN"` and `minimum_chrome_version` were deliberately excluded from 2.2.** Group 1
+  established both work (UG's CSP is `frame-ancestors` only, no `script-src`; `world: "MAIN"` needs
+  Chrome 111+). Neither is declared yet; group 3 declares what it can justify.
+- **Design decision 8 — TabSpot must poll UG for position.** The poll rate is deliberately deferred to
+  this group, and **the interop module should own the loop's lifecycle.** Note the pull path
+  (`requestPlaybackSecond()`, sub-millisecond) is **not side-effect-free**; the push path
+  (`onPlaybackPositionChanged`, ~5 Hz) **stalls past 1.6 s**.
 
-### Carried into groups 3, 4 and 7 — already in `design.md`, repeated so a cold reader sees them
+### Environment facts, established and re-confirmed in group 2
 
-- **TabSpot must poll UG for position** (decision 8). The SDK emits `player_state_changed` on real
-  changes only — 0 events in 4000 ms of undisturbed playback. The pull path is not side-effect-free.
-  The poll rate is deliberately deferred to group 3; the interop module should own the loop's
-  lifecycle.
+- `pnpm install` and `pnpm build` need the Bash sandbox **disabled** — corepack's cache dir
+  (`~/.cache/node/corepack`) and the npm registry host are both blocked. `pnpm test` and `pnpm check`
+  run sandboxed fine.
+- `webExt: { disabled: true }` in `wxt.config.ts` is deliberate. Left at its default, `pnpm dev`
+  launches its own browser on a **fresh disposable profile with no UG Pro session** — the very page a
+  live check must run against would be unreachable. Pointing `webExt.binaries.chrome` at the Chrome
+  Dev binary does **not** fix this; the profile is still blank. Live verification means the Product
+  Owner loading unpacked into their own Chrome Dev profile.
+- **The dev build declares permissions the production build does not** — `host_permissions` for
+  `tabs.ultimate-guitar.com` and `localhost`, plus a background service worker, added by WXT only
+  under `command === "serve"` (`core/utils/manifest.mjs:256-258`). The production manifest declares
+  **zero**. Not a defect; do not "fix" it.
+
+### Product Owner decisions from group 2 — do not revisit
+
+**pnpm** (already fixed by the project `CLAUDE.md` gates), **Biome** for lint+format over
+ESLint + Prettier, and **Vitest with `--passWithNoTests`** and *no placeholder test* — a vacuous green
+test is worse than an honest empty run, because it makes the gate look meaningful when it is not.
+
+### Carried into groups 4 and 7 — already in `design.md`, repeated so a cold reader sees them
+
 - **A `204` from `PUT /me/player` is not proof of transfer** (decision 10). It took a second call to
   reach `is_active=true` on the live run. Confirm, then retry.
 - **The SDK's first reported state is stale** — the live run saw a previous track and position before
   playback began.
 - **UG's transport is two-state** (decision 9): playing and paused, no stop. Task 7.4's "stop both"
   means pause both.
-- **Rewind is a silent seek** — no status event. It is in scope, narrowed to a single re-alignment at
-  the rewind point (`specs/synchronized-playback/spec.md`). Its **destination is not established** —
-  the one measurement landed at `15.910`, not zero.
+- **Rewind is a silent seek** — no status event. In scope, narrowed to a single re-alignment at the
+  rewind point (`specs/synchronized-playback/spec.md`). Its **destination is not established** — the
+  one measurement landed at `15.910`, not zero.
 - **The player is a mode, not a URL property** (`PRO`/`CHORDS` toggle) and **UG can drop the session
   under a loaded page**, leaving the player rendered but feature-locked. Both bear on 3.5 and 6.4.
 - **Tab Capture captures the whole tab**, so a task 7.5 failure to mute UG's synth would be audible as
@@ -4936,7 +4965,8 @@ stub that logs once — it exists to be what 2.3 observes, and nothing more.
 ### Standing caution for whoever picks this up
 
 Claims that outran their evidence have been caught **four** times across this change. Block 2A is the
-counter-example worth copying: the reviewer checked WXT's dev-reload behaviour by tracing
-`browser.tabs.reload` through 0.21.4's source and by running `pnpm dev` to see no browser open —
-rather than accepting either claim as written. **Treat "I have not seen it work" as an untested
-hypothesis — and "I saw it do X once" as a single observation, not a rule.**
+counter-example worth copying: the reviewer established WXT's dev-reload behaviour by tracing
+`browser.tabs.reload` through 0.21.4's source and by running `pnpm dev` to watch no browser open —
+rather than accepting either claim as written. It also checked the two ways the 2.3 pass/fail could
+have lied before endorsing it. **Treat "I have not seen it work" as an untested hypothesis — and "I
+saw it do X once" as a single observation, not a rule.**
