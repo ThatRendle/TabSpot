@@ -2990,62 +2990,83 @@ tasks 1.7 and 9.2 re-aimed at the external shifter. Change validates.
 
 ## NEXT
 
-Block 1A (task 1.1) — **CLOSED.** Answered yes by both paths, Product Owner-confirmed, reviewer
-signed off, ticked, committed.
+**Resume point: task 1.6 (re-aimed). Brief a new block 1C against ADR-0004.**
+Branch `change/add-spotify-playalong`, working tree **clean**, 5/46 ticked, 3 commits, **none pushed**
+(`aec0781`, `4aba6f4`, `5f905a6`). No background agents running. This repo has **no `supervisor`
+role** — only `worker` and `reviewer` — so there is no section-level approval gate to check.
 
-Block 1B (1.2–1.5) — **findings complete, reviewer signed off, code gates green. Blocked solely on
-the Product Owner.**
+### Closed
 
-| Task | Answer |
-|---|---|
-| 1.2 play/stop | `onPlaybackStatusChanged` on `_xtzMainWasmModule` — play `0`, pause `1`, **rewind fires nothing** |
-| 1.3 position | `requestPlaybackSecond()` — synchronous, sub-ms, **verified fresh** (14 distinct pulls vs 1 push in-window), ~25 ms resolution; plus a 5 Hz push carrying elapsed seconds **and** bar index |
-| 1.4 synth mute | `setGeneralVolume` — settable and observable; no worklet `AudioParam`, and `AudioContext.suspend()` is too blunt |
-| 1.5 tempo data | **NOT ANSWERED — retired as moot.** Only ever 1.3's fallback; 1.3 is answered. `checkTempoDataReachable()` has never been run |
+- **Block 1A (1.1)** — content script reaches UG's page context by both paths. Committed `5f905a6`.
+- **Block 1B (1.2–1.5)** — UG's `xtz` player characterised; Product Owner confirmed, reviewer signed
+  off, committed `4aba6f4`. 1.5 is ticked as **retired-moot, not investigated** — a deliberate Product
+  Owner call, recorded in the commit body.
+- **Block 1C in its original form — ABANDONED, not completed.** It was built and reviewed to sign-off,
+  then discarded when the mechanism it measured was abandoned. `spike/spotify-seek-probe.js` is
+  **deleted**; `spike/FINDINGS-1C.md` keeps the reasoning and the surviving findings.
 
-**The one outstanding gate: the Product Owner reloads the unpacked extension and runs
-`spike/README.md` "Block 1B" once.** This is not a formality. Every measurement above was taken with
-**ad-hoc instrumentation replicating the probe's logic**, because `chrome://extensions` is a
-browser-internal page automation cannot reach — so the committed probe has still **never executed**.
-The findings are real; "the committed code re-derives them" is precisely what remains unproven, and
-that committed code is what group 3 will build on long after this session's console is gone.
+### The architecture changed this session — ADR-0004 (`aec0781`)
 
-Then: tick 1.2–1.5, commit block 1B.
+Spotify's web player **gates playback initiation on tab visibility plus a genuine human gesture**
+(anti-fraud). Scripted clicks do not qualify; no media element exists while hidden. Once started, a
+hidden tab plays fine — so the gate is on *starting*, which is fatal given task 7.6's dozens of
+stop/start cycles.
 
-**Block 1C (1.6–1.7)** is next and is untouched — Spotify seek precision (Web API `/me/player/seek`
-vs setting `currentTime` on a media element) and whether the pitch-shifting extension still functions
-while a content script drives the same tab. This settles `design.md` decision 6.
+**ADR-0004 supersedes ADR-0002 _in part_:**
+- *Where the recording plays* — **changed**: TabSpot hosts a **Web Playback SDK** player injected into
+  the **UG tab page**.
+- *Who shifts the pitch* — **unchanged**: still the external extension. **TabSpot processes no audio.**
+  The Product Owner tested the extension's **Tab Capture mode** against the UG page's own synth and it
+  works, which is what killed a briefly-adopted B+C draft and saved building an audio engine.
 
-### Carried to task 1.8 (block 1D) — Product Owner decisions, not the architect's
+### Next actions, in order
+
+1. **Brief block 1C-revised** for the re-aimed 1.6 and 1.7:
+   - **1.6** — inject `sdk.scdn.co` into a UG Pro page (block 1A verified UG's CSP is
+     `frame-ancestors` only, **no `script-src`**, so nothing blocks it), create the SDK device, make it
+     the active Connect device, and measure `player.seek()`. Reuse the measurement contract the
+     deleted probe earned through three review rounds: **latency to a real state change (not to the
+     call returning), accuracy, effectiveness (playback actually advances from the new position), and
+     variance with the tail intact**.
+   - **1.7** — confirm Tab Capture shifts the **SDK's** audio in the UG page and preserves timing.
+2. **Then 1.8 (block 1D)** — and note it has grown: `design.md` still describes decision 2 as option A
+   throughout, and its Open Questions 3 and 4 aim at abandoned mechanisms. 1.8 is now "rewrite the
+   Spotify half of the design", not "write up findings".
+
+### ❓ Open for the Product Owner — asked, not yet answered
+
+**How should 1.6 authenticate?** The SDK needs an OAuth token with the `streaming` scope (Premium
+required). Options put to them: the spike takes a token **pasted at their own console** (keeps
+credentials out of the repo entirely, as the deleted probe did — recommended), or task **4.1 moves
+earlier**, which puts real auth work inside a throwaway spike. **No answer yet — ask before briefing.**
+
+### Carried to task 1.8 — Product Owner decisions, not the architect's
 
 1. **UG has no stop state.** Only playing (`0`) and paused (`1`). Task 7.4 says "stop both together";
-   there is nothing called stop to observe, and task 3.1's interop interface should be two-state.
-2. **Rewind is a silent seek — `synchronized-playback` can be de-synced by a control the spec never
-   considered.** Rewind mid-playback moved the tab ~94 s with status unchanged and no event fired.
+   there is nothing called stop to observe, and task 3.1's interface should be two-state.
+2. **Rewind is a silent seek.** Mid-playback rewind moved the tab ~94 s with status unchanged and **no
+   event fired** — `synchronized-playback` can be de-synced by a control the spec never considered.
    Position must be watched, not just status; `onPlaybackPositionChanged` does fire across the jump,
    so a discontinuity in elapsed seconds is the detectable signal.
-3. ~~`tab-track-linking` never contemplated "a page with no player at all"~~ — **RETRACTED**, see the
-   retraction post above; it rested on my wrong claim about the `-official-` page. **Replaced by:**
-   the same song has **two distinct Pro tab URLs, both with players, in different keys**
+3. **The same song has two Pro tab URLs, both with players, in different keys**
    (`-official-1910943` → `Bm`; `-guitar-pro-3588305` → `D`). Task 5.2 keys storage on the URL, so
-   these are two separate records — **linking a track on one does not link it on the other, for the
-   same song.** Probably correct, but a behaviour to see rather than discover.
-4. ~~UG's player has native backing-track support and a YouTube playback mode, materially the
-   Songsterr arrangement~~ — **RETRACTED. This was wrong, and the Product Owner corrected it.**
+   these are two separate records — **linking a track on one does not link it on the other**.
+4. **Decision 7 confirmed and strengthenable.** `setPlayPositionByTime` means UG accepts a seek *to* a
+   time, not merely reports one — both directions of the map are available, where the design assumed
+   only reads.
+5. **Tab Capture now couples 7.5 to `key-matching`.** It captures the *whole tab's* audio, including
+   UG's synth. Task 7.5 mutes the synth during play-along, so a 7.5 failure would be audible as UG's
+   synth being pitch-shifted alongside the record.
+6. **The player's presence is a mode, not a URL property.** The `-official-` page has a `PRO`/`CHORDS`
+   toggle, so the player can appear and disappear with no navigation — bears on task 6.4 (dormant
+   state) and 3.5 (make failure explicit).
+7. **UG can drop the session under a loaded page**, leaving the player rendered but feature-locked
+   without a reload. Task 3.5 should detect it; to TabSpot it looks like the player losing
+   capabilities mid-session.
 
-   What I actually observed: the *method names* `enableYouTubePlayback`, `loadBackingTracksByUrls`,
-   `setBackingTrackForPart`, `switchOnBackingTracks` on the `xtzApi` prototype. What I did **not**
-   observe: what any of them do. I inferred a product capability from an API surface and stated it as
-   fact.
+### Standing caution for whoever picks this up
 
-   Per the Product Owner, who knows the product: UG ships a **separate Chrome extension** that adds
-   buttons to *Spotify's* web player to jump to chords — there is no YouTube embedded in the UG tab
-   page. And a UG "backing track" is a **higher-quality recorded instrumental — still no vocals**.
-
-   **This does not touch the proposal's premise, and my claim wrongly suggested it might.** An
-   instrumental without vocals is not the record; getting the actual record against an official tab is
-   precisely what this change exists to do. Nothing here is "materially the Songsterr arrangement".
-   Not carried to 1.8 — there is no product decision here, because there was no finding.
-5. **Decision 7 is confirmed and can be strengthened.** `setPlayPositionByTime` means UG accepts a
-   seek *to* a time, not merely reports one — both directions of the map are mechanically available,
-   where the design assumed only the read direction.
+Three times this session I asserted a capability limit from indirect evidence without testing it — the
+`-official-` page "has no player", `enableYouTubePlayback` implying a Songsterr-like mode, and the
+pitch shifter only working on `open.spotify.com`. All three were wrong and all three were caught by the
+Product Owner. **Treat "I have not seen it work" as an untested hypothesis, not a finding.**
