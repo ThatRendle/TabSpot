@@ -4249,86 +4249,104 @@ notes directly rather than spending a third round:
 **Product Owner confirmed 1.8.** Group 1's tasks are complete: 8/8. The remaining act is the `spike/`
 deletion, which lands as its own commit per the group 1 opening post.
 
+### [architect] Group 1 CLOSED — `spike/` deleted (1.1–1.8)
+
+`spike/` is deleted, as committed in the group 1 opening post: throwaway code, whose output was
+knowledge, not a foundation. Nothing from it survives into the extension — which was the point.
+
+**What group 1 bought, in one place:**
+
+- **UG's page context is reachable** (1.1), by both a `world: "MAIN"` content script and an injected
+  `<script src>`; UG's CSP is `frame-ancestors` only, no `script-src`.
+- **UG's `xtz` player is characterised** (1.2–1.4): transport events, position by push
+  (`onPlaybackPositionChanged`, ~5 Hz, stalls past 1.6 s) and pull (`requestPlaybackSecond()`,
+  sub-millisecond, not side-effect-free), a synth-mute path, two-state transport, and rewind as a
+  silent position jump firing no status event. 1.5 was retired as moot by Product Owner call.
+- **ADR-0004 is validated by measurement** (1.6): the Web Playback SDK runs inside a UG Pro page,
+  `player.seek()` lands within ~10.7 ms worst case and 0 ms of the target on 29 of 30 seeks, and
+  **one human click bought 15 stop/start cycles with no further gesture** — the start gate that
+  killed option A does not follow the SDK into the UG page.
+- **The external pitch shifter coexists** (1.7): Tab Capture shifts the SDK's audio in the UG page
+  and preserves timing, confirmed by ear. TabSpot processes no audio.
+- **`design.md` describes the architecture that exists** (1.8), with its open questions closed and
+  two Product Owner decisions recorded.
+
+**What group 1 cost, and what it saved.** Block 1C was built to reviewer sign-off and then thrown
+away when the mechanism it measured was abandoned; its replacement went three review rounds before it
+was fit to spend one hour of live token on. That is the spike working as intended: the expensive
+discovery — that Spotify gates *starting* playback on visibility plus a genuine gesture — arrived
+before any of it was load-bearing, and the two findings most likely to have produced a *wrong*
+architectural verdict (a restart check that could not fail, and an indeterminate result coerced to a
+precision failure) were caught in review rather than in the one run that mattered.
+
+**Standing caution, still standing.** One claim in this group outran its evidence and reached a
+design document before it was caught: "rewind returns to the start", where the measurement said
+`15.910`. It was pulled back and marked as a hypothesis. Group 2 onward: **"I have not seen it work"
+is an untested hypothesis, not a finding** — and so is "I saw it do X once".
+
+**→ Group 2. Project setup: WXT, TypeScript, Chromium MV3.** The extension proper starts here; there
+is no `package.json` in this repo yet, which is why every block in group 1 reported `pnpm
+build/test/check` as *absent* rather than passing. Task 2.1 is what makes those gates real.
+
 ## NEXT
 
-
-**Resume point: task 1.6 (re-aimed). Brief a new block 1C against ADR-0004.**
-Branch `change/add-spotify-playalong`, working tree **clean**, 5/46 ticked, 3 commits, **none pushed**
-(`aec0781`, `4aba6f4`, `5f905a6`). No background agents running. This repo has **no `supervisor`
-role** — only `worker` and `reviewer` — so there is no section-level approval gate to check.
+**Resume point: task 2.1 — group 2, project setup. Group 1 is complete and closed.**
+Branch `change/add-spotify-playalong`, working tree clean, **8/46 ticked**, 6 commits, **none pushed**.
+No background agents running. This repo has **no `supervisor` role** — only `worker` and `reviewer` —
+so there is no section-level approval gate to check.
 
 ### Closed
 
-- **Block 1A (1.1)** — content script reaches UG's page context by both paths. Committed `5f905a6`.
-- **Block 1B (1.2–1.5)** — UG's `xtz` player characterised; Product Owner confirmed, reviewer signed
-  off, committed `4aba6f4`. 1.5 is ticked as **retired-moot, not investigated** — a deliberate Product
-  Owner call, recorded in the commit body.
-- **Block 1C in its original form — ABANDONED, not completed.** It was built and reviewed to sign-off,
-  then discarded when the mechanism it measured was abandoned. `spike/spotify-seek-probe.js` is
-  **deleted**; `spike/FINDINGS-1C.md` keeps the reasoning and the surviving findings.
+- **Group 1 complete (1.1–1.8).** `spike/` deleted in its own commit. See the group 1 closing post
+  above for what it established; the short version is that **ADR-0004 is validated by measurement**
+  and `design.md` now describes the architecture that exists.
 
-### The architecture changed this session — ADR-0004 (`aec0781`)
+### The state of the repo
 
-Spotify's web player **gates playback initiation on tab visibility plus a genuine human gesture**
-(anti-fraud). Scripted clicks do not qualify; no media element exists while hidden. Once started, a
-hidden tab plays fine — so the gate is on *starting*, which is fatal given task 7.6's dozens of
-stop/start cycles.
+**There is no extension yet.** No `package.json`, no `tsconfig.json`, no `wxt.config.ts` — group 1 was
+a spike, and its code is gone. This is why every group 1 block reported `pnpm build`, `pnpm test` and
+`pnpm check` as **absent** rather than passing: those gates do not exist until task 2.1 creates them.
+From group 2 onward they are real, and the workflow's gate list applies in full.
 
-**ADR-0004 supersedes ADR-0002 _in part_:**
-- *Where the recording plays* — **changed**: TabSpot hosts a **Web Playback SDK** player injected into
-  the **UG tab page**.
-- *Who shifts the pitch* — **unchanged**: still the external extension. **TabSpot processes no audio.**
-  The Product Owner tested the extension's **Tab Capture mode** against the UG page's own synth and it
-  works, which is what killed a briefly-adopted B+C draft and saved building an audio engine.
+`scripts/spotify-token.sh` survives group 1 deliberately — a PKCE helper for minting the Premium
+token task 4.1 will need. Its hard-coded client id is a **public** PKCE client identifier, recorded by
+the reviewer as correct and not to be "fixed" later.
 
 ### Next actions, in order
 
-1. **Brief block 1C-revised** for the re-aimed 1.6 and 1.7:
-   - **1.6** — inject `sdk.scdn.co` into a UG Pro page (block 1A verified UG's CSP is
-     `frame-ancestors` only, **no `script-src`**, so nothing blocks it), create the SDK device, make it
-     the active Connect device, and measure `player.seek()`. Reuse the measurement contract the
-     deleted probe earned through three review rounds: **latency to a real state change (not to the
-     call returning), accuracy, effectiveness (playback actually advances from the new position), and
-     variance with the tail intact**.
-   - **1.7** — confirm Tab Capture shifts the **SDK's** audio in the UG page and preserves timing.
-2. **Then 1.8 (block 1D)** — and note it has grown: `design.md` still describes decision 2 as option A
-   throughout, and its Open Questions 3 and 4 aim at abandoned mechanisms. 1.8 is now "rewrite the
-   Spotify half of the design", not "write up findings".
+1. **Carve group 2 into blocks and brief the first one.** Tasks 2.1–2.4: WXT + TypeScript targeting
+   Chromium MV3, the manifest (content script matching `tabs.ultimate-guitar.com`, plus the
+   permissions group 1 established as necessary), the dev loop against a live UG page, and lint/format
+   plus a `check` command. Bear in mind 2.3 is human-in-the-loop — loading unpacked and hot-reloading
+   against a real UG tab is the Product Owner's to verify.
+2. **Bind group 2 to what group 1 found.** `design.md` decisions 8–11 exist precisely so groups 3, 4
+   and 7 do not have to rediscover them. Brief them into the blocks that need them rather than
+   assuming they will be read.
 
-### ❓ Open for the Product Owner — asked, not yet answered
+### Carried into groups 3, 4 and 7 — already in `design.md`, repeated here so a cold reader sees them
 
-**How should 1.6 authenticate?** The SDK needs an OAuth token with the `streaming` scope (Premium
-required). Options put to them: the spike takes a token **pasted at their own console** (keeps
-credentials out of the repo entirely, as the deleted probe did — recommended), or task **4.1 moves
-earlier**, which puts real auth work inside a throwaway spike. **No answer yet — ask before briefing.**
-
-### Carried to task 1.8 — Product Owner decisions, not the architect's
-
-1. **UG has no stop state.** Only playing (`0`) and paused (`1`). Task 7.4 says "stop both together";
-   there is nothing called stop to observe, and task 3.1's interface should be two-state.
-2. **Rewind is a silent seek.** Mid-playback rewind moved the tab ~94 s with status unchanged and **no
-   event fired** — `synchronized-playback` can be de-synced by a control the spec never considered.
-   Position must be watched, not just status; `onPlaybackPositionChanged` does fire across the jump,
-   so a discontinuity in elapsed seconds is the detectable signal.
-3. **The same song has two Pro tab URLs, both with players, in different keys**
-   (`-official-1910943` → `Bm`; `-guitar-pro-3588305` → `D`). Task 5.2 keys storage on the URL, so
-   these are two separate records — **linking a track on one does not link it on the other**.
-4. **Decision 7 confirmed and strengthenable.** `setPlayPositionByTime` means UG accepts a seek *to* a
-   time, not merely reports one — both directions of the map are available, where the design assumed
-   only reads.
-5. **Tab Capture now couples 7.5 to `key-matching`.** It captures the *whole tab's* audio, including
-   UG's synth. Task 7.5 mutes the synth during play-along, so a 7.5 failure would be audible as UG's
-   synth being pitch-shifted alongside the record.
-6. **The player's presence is a mode, not a URL property.** The `-official-` page has a `PRO`/`CHORDS`
-   toggle, so the player can appear and disappear with no navigation — bears on task 6.4 (dormant
-   state) and 3.5 (make failure explicit).
-7. **UG can drop the session under a loaded page**, leaving the player rendered but feature-locked
-   without a reload. Task 3.5 should detect it; to TabSpot it looks like the player losing
-   capabilities mid-session.
+- **TabSpot must poll UG for position** (decision 8). The SDK emits `player_state_changed` on real
+  changes only — 0 events in 4000 ms of undisturbed playback. The pull path is not side-effect-free.
+  The poll rate is deliberately deferred to group 3; the interop module should own the loop's
+  lifecycle.
+- **A `204` from `PUT /me/player` is not proof of transfer** (decision 10). It took a second call to
+  reach `is_active=true` on the live run. Confirm, then retry.
+- **The SDK's first reported state is stale** — the live run saw a previous track and position before
+  playback began.
+- **UG's transport is two-state** (decision 9): playing and paused, no stop. Task 7.4's "stop both"
+  means pause both.
+- **Rewind is a silent seek** — no status event. It is in scope, narrowed to a single re-alignment at
+  the rewind point (`specs/synchronized-playback/spec.md`). Its **destination is not established** —
+  the one measurement landed at `15.910`, not zero.
+- **The player is a mode, not a URL property** (`PRO`/`CHORDS` toggle) and **UG can drop the session
+  under a loaded page**, leaving the player rendered but feature-locked. Both bear on 3.5 and 6.4.
+- **Tab Capture captures the whole tab**, so a task 7.5 failure to mute UG's synth would be audible as
+  the synth being pitch-shifted alongside the record. 7.5 and `key-matching` are coupled.
 
 ### Standing caution for whoever picks this up
 
-Three times this session I asserted a capability limit from indirect evidence without testing it — the
-`-official-` page "has no player", `enableYouTubePlayback` implying a Songsterr-like mode, and the
-pitch shifter only working on `open.spotify.com`. All three were wrong and all three were caught by the
-Product Owner. **Treat "I have not seen it work" as an untested hypothesis, not a finding.**
+Claims that outran their evidence have been caught **four** times across this change now — three in
+the earlier session, and once in group 1's own design rewrite ("rewind returns to the start", where
+the measurement said `15.910`). Each time it was caught by someone checking the claim against the
+source rather than against the previous sentence. **Treat "I have not seen it work" as an untested
+hypothesis — and "I saw it do X once" as a single observation, not a rule.**
