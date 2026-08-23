@@ -338,17 +338,61 @@ SDK's documentation:
 Two findings from block 1B that change what "the player is present" and "the player still works" mean
 for TabSpot:
 
-- **Presence is a mode, not a URL property.** The `-official-` page carries a `PRO`/`CHORDS` toggle
-  that makes the interactive player appear and disappear with **no navigation** — the URL is unchanged
-  either way. Task 6.4 (dormant state) and 3.5 (making failure explicit) must detect this as a mode
-  change on an already-open tab, not assume presence is settled once at page load.
+- ~~**Presence is a mode, not a URL property.** The `-official-` page carries a `PRO`/`CHORDS` toggle
+  that makes the interactive player appear and disappear with **no navigation**.~~ **REFUTED by the
+  block 3C live run (Q4).** Interrogated live *while in CHORDS mode*, `xtzApi` is the **same object**,
+  `_xtzMainWasmModule` is the **same module**, and hooks installed before the toggle are **still
+  installed after it**. What unmounts is the rendered score view — the vnode count falls from 3446 to
+  376 — while the player object and its engine persist, reachable by the same scan. **The view
+  disappears; the player does not.** This was an observation about the UI recorded as a fact about the
+  engine, the fifth group-1 finding to prove narrower than the live page.
+
+  **Consequence, decided by the Product Owner:** TabSpot does **nothing** on a `PRO`/`CHORDS` toggle.
+  Sync continues, because nothing it depends on has changed. 3.5 does not detect this (its silence
+  during the live toggle was correct behaviour), and 6.4's dormant state does not treat it as a
+  presence change. No detection is built for it — the vnode-count drop is *available* as a signal and is
+  deliberately **not** used, since acting on it would be the same class of over-fit that produced this
+  bullet.
 - **UG can drop the session under a loaded page**, leaving the player rendered but feature-locked
   without a reload. To TabSpot this looks like the player losing capabilities mid-session — task 3.5
-  must detect it, not assume a rendered player is necessarily a working one.
+  must detect it, not assume a rendered player is necessarily a working one. **Still untested** — the
+  3C live run did not exercise it, and it must not be assumed to fall alongside the refuted bullet
+  above. 3.5 reports symptoms (`xtz-api-unreachable`, `hook-uninstalled`, `pull-unresponsive`,
+  `mute-callback-unavailable`) without claiming to know a cause; classifying a dropped session remains
+  open.
 
 Task 7.5 (Tab Capture) is coupled to `key-matching` for the same reason decision 2 already notes:
 Tab Capture captures the *whole tab's* audio, so a 7.5 failure to mute UG's synth during play-along
 would be audible as the synth being pitch-shifted alongside the record, not silently absent.
+
+### 12. Muting is per-part, on a 0–1 scale — measured by ear, not inferred
+
+Established by the block 3C live run, superseding the muting half of Open Question 1.
+
+- **`setPartVolume(part, 0)` silences UG's synth in the MIDI default** — the mode a tab opens in.
+  Confirmed **by ear** by the Product Owner with playback running, on the least invasive of the four
+  candidates. The other three (`setPlayableParts`, `selectSinglePart`, `audioContext.suspend()`) were
+  deliberately not tested: the candidates were ordered by increasing invasiveness so the run could stop
+  at the first that worked.
+- **It does not freeze the playback clock 3.3 reads.** While muted, position ran 105.845 → 108.596 with
+  *both* sources advancing (pull 12/12 at 249.9 ms, push 5 events at 576.8 ms). This was the hazard
+  that could have made the whole investigation moot.
+- **Volume is a 0–1 float, not 0–100.** Read live off `onPartAudioStateChanged`.
+- **`setPartVolume` accepts out-of-range part indices silently** — 64 parts set without a throw. **The
+  part count cannot be discovered by probing it**; 3.4 needs another source.
+- **`onPartAudioStateChanged(partIndex, volume, ?, ?)`** pushes per-part volume changes, **only for the
+  part that changed**, and **emits duplicates** (3–5 per value). Args 2 and 3 were `0` throughout and
+  are **unidentified** — not modelled.
+- **There is no getter for part volumes.** `xtzApi`'s 13 own non-function members hold no part state; it
+  lives in the WASM heap. This is why the probe's in-page restore was deleted rather than fixed.
+
+**Open, and blocking 3.4's implementation: un-muting.** A part nobody has touched emits nothing, so a
+fresh `attach()` knows no volumes to restore. **Product Owner ruling:** before 3.4 is implemented, test
+whether a `document_start` content script can hook early enough to catch `onPartAudioStateChanged`
+emitting the initial roster — score chunks load asynchronously *after* the page, and
+`onScoreLoadingStarted`/`onScoreLoaded` exist. If it does, restore is exact. **Untested; not to be built
+on until it is.** Restoring to a guessed default (1.0) is explicitly rejected — it would silently
+discard a custom mix, and is the same observation-as-rule error five findings have already cost.
 
 ## Risks / Trade-offs
 
@@ -384,8 +428,10 @@ Rollback is uninstalling the extension; UG and Spotify are untouched by its abse
 1. ~~Does UG Pro's player expose play/pause events, a current position, and a means of silencing its
    synth?~~ **Closed — yes to all three.** Block 1B: `onPlaybackStatusChanged` for play/pause
    (decision 9), `onPlaybackPositionChanged`/`requestPlaybackSecond` for position (decision 7),
-   `setGeneralVolume` for muting, effect confirmed via `onGeneralAudioStateChanged`.
-   `spike/FINDINGS-1B.md`.
+   ~~`setGeneralVolume` for muting, effect confirmed via `onGeneralAudioStateChanged`~~ — **the muting
+   half was WRONG and is superseded by decision 12.** `setGeneralVolume` governs the backing-track
+   path only; in the MIDI default the synth plays straight through it. The conclusion was inferred
+   from a log line and never verified against actual silence. `spike/FINDINGS-1B.md`.
 2. ~~Is elapsed time available from UG, or must the tempo map be computed from tab data?~~ **Closed —
    elapsed time is available, both push and a synchronous pull** (decision 7). The tempo-data fallback
    (task 1.5) was never needed and is retired as moot, not investigated.

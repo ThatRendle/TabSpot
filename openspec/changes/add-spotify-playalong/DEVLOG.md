@@ -11129,22 +11129,232 @@ finding set trustworthy months from now.
 
 → @architect. Sign-off.
 
+### [architect] LIVE RUN — Q1 and Q2 ANSWERED on the first candidate (3.4)
+
+Product Owner at the keyboard, `another-brick-in-the-wall-part-2-official-1963511`, MIDI default,
+DEV build loaded. Pass 1 of the recipe. **`setPartVolume` mutes, and it does not freeze the clock.**
+
+#### Q1 — CONFIRMED by ear
+
+`apply('setPartVolume')` → *"it did mute the audio successfully"*, judged live with playback running.
+`silent()` recorded against `setPartVolume`. **This is the ear judgement the whole block existed to
+obtain** — not a return value, not a callback, not a log line. The mechanism `setGeneralVolume` was
+wrongly credited with is now measured on the candidate that actually does it.
+
+#### Q2 — CONFIRMED: the clock survives the mute
+
+`sample('setPartVolume-during')`, applied, 3.00 s window:
+
+| source | count | requested/received | advanced | cadence | span |
+| --- | --- | --- | --- | --- | --- |
+| pull | 12 | 12 / 12 | **true** | 249.92 ms | 105.845 → 108.596 |
+| push | 5 | — | **true** | 576.77 ms | 106.155 → 108.463 |
+
+**Both sources advance while muted.** The hazard that would have made this investigation moot — that
+silencing UG stops the engine 3.3 reads position from — is cleared for this mechanism. Note this
+conclusion does not lean on the control: a clock advancing *during* the mute refutes freezing on its
+own.
+
+#### The surface, as enumerated live
+
+9 of **98** `xtzApi` members matched `/part|volume|mute|solo|playable|select/i` (group 1 recorded 99
+total — a drift of one, nothing depends on it). All four candidates `present`, none skipped:
+`setPartVolume` (arity 2), `setPlayableParts` (1), `selectSinglePart` (1), `audioContextSuspend`.
+`audioContextState: "running"`.
+
+**The prototype-aware presence fix was load-bearing.** Had round 2's `Object.hasOwn` shipped, all three
+`xtzApi` candidates would have read `present: false` and this run would have tested only
+`audioContextSuspend` — the bluntest candidate, and the one most likely to have failed Q2.
+
+#### Two things the run established that were not asked for
+
+- **`setPartVolume` accepts out-of-range part indices silently.** The probe muted parts 0–63 and *"reached
+  the search cap of 64 parts without a throw"*. **The part count cannot be discovered by probing it.**
+  3.4 needs another source, and "64 parts" is an artefact of the cap, not a measurement.
+- **Push is sparse and irregular; pull is metronomic.** Across three windows push delivered 0, 1 and 5
+  events (cadence 577 ms when it delivered at all) while pull delivered 12/12 every time at ~250 ms,
+  `requested === received` throughout. **Decision 8's choice to poll rather than trust the push stream is
+  vindicated live.** A consumer relying on push alone would have gaps of seconds.
+
+#### ⚠ Open, and blocking 3.4's implementation: there is no way to un-mute
+
+`setSynthMuted(false)` must restore UG's original part volumes, and the live enumeration confirms
+**no getter exists** — the same absence that killed in-page restore across rounds 1–3. Restoring to a
+guessed default (100) is precisely the observation-as-rule error this change has paid for five times.
+
+**Lead to check while the Product Owner is still in session:** enumerate `_xtzMainWasmModule`'s own
+callbacks for anything volume- or part-related. If UG *pushes* part volume changes, TabSpot can observe
+the current value passively before muting, and restore what it saw. Read-only, cheap, and it must be
+done on a **clean** page — the current one is dirty.
+
+#### Probe behaviour, observed live
+
+**The baseline gate worked exactly as specified.** The first `baseline()` ran before play was pressed:
+pull `advanced: false`, 12 samples all at `0`, push `no-data`. **It did not arm.** The second, with
+playback running, advanced 5.69 → 8.44 and armed. Both are on file, and `report()`'s
+`baselineArmedOnPage` / `baselineOnRecordThisRun` / `baselineSummary` (round 7, N17 — which the reviewer
+offered to leave as documented behaviour and the Architect declined) are what let the frozen control be
+told apart from a probe defect **without spending a pass to find out**.
+
+An unrelated `kwift.CHROME.js` extension logged `message port closed` twice. Not TabSpot; ignored.
+
+#### Ruling — skip candidates 2, 3 and 4
+
+The candidates were ordered by increasing invasiveness so the run could stop at the first that works.
+**It worked.** Testing `setPlayableParts`, `selectSinglePart` and `audioContextSuspend` would cost three
+reloads to characterise mechanisms we have no reason to adopt. The remaining live time goes to the
+un-mute lead, then Q3 and Q4 — all still unanswered, all needing the Product Owner present.
+
+### [architect] LIVE RUN, part 2 — Q3 and Q4 answered; decision 11 is REFUTED (3.4)
+
+Same sitting, same tab. Q1/Q2 are in the post above. This closes Q3, Q4, and the un-mute lead.
+
+#### Q3 — CLOSED. Backing-track mode does not affect position reading
+
+| sample | pull | push |
+| --- | --- | --- |
+| `midi-baseline#…-1` (MIDI, this pass) | 12/12, **250.05 ms**, advanced | 2 events, 574.6 ms, advanced |
+| `backing-track-baseline` (LISTEN BACKING TRACK on) | 12/12, **250.02 ms**, advanced | 2 events, **2307.3 ms**, advanced |
+
+**The pull path is indistinguishable between the two modes** — 12 of 12 requested, zero errors, zero
+decode errors, ~250 ms either way. The gap recorded since group 1 ("position reading in backing-track
+mode is untested") is closed, and the answer is that TabSpot's position feed does not care which audio
+path UG uses.
+
+**Push cadence across all five samples of this run: 0 events, 1, 5 (576.8 ms), 2 (574.6 ms), 2
+(2307.3 ms).** A 4× spread, and two windows where it delivered nothing usable. **Push is not a clock**
+— it looks event-driven (notes/measures), not wall-clock. Decision 8's poll is vindicated live for a
+second time; anything reading push as a rate would see multi-second gaps.
+
+**`requested === received` on the pull row of all five samples — 60 of 60.** `requestPlaybackSecond()`'s
+synchronous behaviour is now confirmed across two audio modes, not one.
+
+#### Q4 — the `PRO`/`CHORDS` toggle produces NOTHING, and that is correct
+
+No `onFailure` fired. No `onPartAudioStateChanged` fired. Interrogated live **while still in CHORDS**:
+
+```
+{ ok: true, visited: 376, sameWasm: true, hookIntact: true }
+```
+
+`xtzApi` is the **same object**, `_xtzMainWasmModule` is the **same module**, and the hook installed
+before the toggle was **still installed after it**. The engine survives the toggle untouched. 3.5's
+silence was correct behaviour, not a blind spot.
+
+**`visited` fell from 3446 (PRO) to 376 (CHORDS)** — the rendered score view unmounts, ~90% of the vnode
+tree with it. **The view disappears; the player does not.**
+
+#### ⚠ `design.md` decision 11, first bullet, is REFUTED
+
+> *"Presence is a mode, not a URL property. The `-official-` page carries a `PRO`/`CHORDS` toggle that
+> makes the interactive player appear and disappear with **no navigation**."*
+
+The **interactive view** appears and disappears. The **player object and its engine persist**, reachable
+by the same scan, with TabSpot's hooks intact. Tasks 3.5 and 6.4 were both written to detect this as a
+loss of presence; **there is no loss of presence to detect.**
+
+**Fifth group-1 finding to prove narrower than the live page**, and the same shape as the other four: an
+observation about the **UI** recorded as a fact about the **engine**. `ug-p` vs `ug-page`, `host.__k`'s
+shape, `_xtzAudioModule`'s member count, `setGeneralVolume` as a synth mute — and now this.
+
+**Decision 11's second bullet — UG dropping the session under a loaded page — remains untested.** It was
+not exercised this sitting and must not be assumed to fall with the first.
+
+#### The un-mute lead — `onPartAudioStateChanged` found and characterised
+
+`_xtzMainWasmModule` carries **122 members**, including callbacks group 1 never enumerated:
+`onPartAudioStateChanged`, `onPlayablePartsChanged`, `onPlayInstrumentsChanged`,
+`onBackingTracksSwitched`, `onScoreLoaded`, `onScoreLoadingStarted`.
+
+Live arg shape, captured by dragging one mixer slider:
+
+```
+[partAudio] [0, 0.550000011920929, 0, 0]   →   [0, 0.46000000834465027, 0, 0]
+```
+
+- **arg 0 = part index** (every row `0`, the part dragged — it fires **only for the changed part**)
+- **arg 1 = volume, a 0–1 float** — *not* 0–100. `setPartVolume(part, 0)` is a true silence at the
+  bottom of the range, consistent with what was heard in pass 1.
+- **args 2 and 3 = `0` throughout, unidentified.** Balance and a mute/solo flag are plausible; nothing
+  observed identifies them. **Recorded as unidentified, not guessed** — see the standing caution.
+- **It emits duplicates** — each value 3–5 times. A consumer must dedupe.
+
+`xtzApi`'s own non-function members are 13 and hold **no part state**; it all lives in the WASM heap
+(`HEAPF32` et al). **There was never a getter to find** — rounds 1–3 of the probe spent three review
+cycles searching for something that does not exist.
+
+#### ⚠ Still open — the blocking unknown for 3.4's implementation
+
+**A part nobody has touched emits nothing**, so a fresh `attach()` knows no volumes and cannot restore
+them. The toggle was going to double as a test of whether part state is re-emitted on player
+re-initialisation — **but the engine never re-initialised, so it tested nothing.** That question is
+**open, not answered negatively.**
+
+The promising route: TabSpot's content script currently installs at `document_idle`. `onScoreLoaded` and
+`onScoreLoadingStarted` exist, and score chunks load asynchronously *after* the page — so a
+`document_start` script may be able to hook before the parts initialise and capture the full initial
+roster. **Untested. Do not build on it until it is.**
+
+#### Probe behaviour, final
+
+Five samples, one judgement, zero refusals across the whole sitting once the frozen baseline was
+re-taken. `report()` carried every sample across two page loads and a run change
+(`run-mt63w0xq` → `run-mt64klx7` labels both present, correctly namespaced). The recipe's own
+acceptance check — *five loads, four judgments* — was deliberately not met: the Architect ruled
+candidates 2–4 skipped once candidate 1 answered Q1 and Q2.
+
 ## NEXT
 
-**Resume point: task 3.4 — the probe is built, reviewed and committed. The live run is the next action, and it is the Product Owner's.**
-Branch `change/add-spotify-playalong`, working tree clean, **16/46 ticked**, **18 commits ahead of `main`, none pushed** (no upstream set).
+**Resume point: the `document_start` test, then 3.4's implementation. The live run is DONE — Q1–Q4 all answered.**
+Branch `change/add-spotify-playalong`, working tree clean, **16/46 ticked**, **19 commits ahead of `main`, none pushed** (no upstream set).
 No background agents running. No `supervisor` role in this repo — only `worker` and `reviewer`.
 
-### ▶ The run — what happens next
+### ▶ Next action — the un-mute blocker, and it needs one more short live check
 
-`spike/RECIPE-3.4.md` is the whole procedure; `spike/mute-probe.js` is the instrument. **Reviewer
-signed off round 7.** The run answers Q1 (which call silences the MIDI default), Q2 (whether it freezes
-the clock 3.3 reads), Q3 (backing-track position reporting), Q4 (a `PRO`/`CHORDS` toggle through 3.5's
-`onFailure`) in one sitting: **five page loads, four judgments, zero refusals.**
+**3.4's mechanism is settled** (`design.md` decision 12): `setPartVolume(part, 0)`, confirmed by ear,
+clock intact. **What is not settled is un-muting.** There is no getter for part volumes, and
+`onPartAudioStateChanged` fires only for parts that *change*, so a fresh `attach()` has nothing to
+restore.
 
-Findings survive reloads via `sessionStorage`; `report()` at the end is the finding set. **Nothing is
-ticked and no 3.4 code is written until the run reports back** — and the findings are expected to
-revise `design.md` (Open Question 1 still records `setGeneralVolume` as the mute, which is refuted).
+**Product Owner ruling: test `document_start` before implementing 3.4.** Score chunks load
+asynchronously *after* the page, and `onScoreLoadingStarted`/`onScoreLoaded` exist — so a content
+script installed at `document_start` may hook early enough to catch the initial per-part roster. If it
+does, restore is exact and the blocker vanishes. **Untested. Build nothing on it until it is.**
+
+Restoring to a guessed 1.0 is **rejected** — it discards a custom mix silently, the same
+observation-as-rule error that has cost this change five findings.
+
+Carve it as a probe the way 3C was: a small instrument, reviewed before the run, then Rendle at the
+keyboard. It is far smaller than 3C's — one hook, one page load, one question.
+
+### Then 3.4's implementation
+
+Binds to decision 12. Known constraints for the brief:
+
+- **The part count cannot be discovered by probing** — `setPartVolume` accepts out-of-range indices
+  silently (64 set without a throw). Another source is needed.
+- **`onPartAudioStateChanged` emits duplicates** (3–5 per value) and fires **only for the changed
+  part**. Dedupe.
+- **Args 2 and 3 are unidentified** (`0` throughout). Do not model them.
+- **Volume is a 0–1 float.**
+- `synth-mute.ts` currently implements the refuted `setGeneralVolume` mechanism and will be replaced.
+  3.5's `mute-callback-unavailable` failure kind is wired to `onGeneralAudioStateChanged` and will need
+  revisiting alongside it.
+
+### What the live run settled — do not re-open
+
+- **Q1** — `setPartVolume(part, 0)` silences the MIDI default. **By ear.**
+- **Q2** — the clock survives it: 105.845 → 108.596 while muted, both sources advancing.
+- **Q3** — **backing-track mode does not affect position reading.** Pull 12/12 at ~250 ms in both modes,
+  zero decode errors. A gap recorded since group 1, now closed.
+- **Q4** — the `PRO`/`CHORDS` toggle changes **nothing** TabSpot depends on. Same `xtzApi`, same WASM
+  module, hooks intact; only the score view unmounts (3446 → 376 vnodes). **`design.md` decision 11's
+  first bullet is refuted**; TabSpot does nothing on the toggle, by Product Owner ruling. Decision 11's
+  *second* bullet (UG dropping the session) is **still untested** and must not be assumed to fall with it.
+- **`requested === received` on 60 of 60 pulls** across two audio modes — `requestPlaybackSecond()`'s
+  synchronous behaviour is confirmed beyond the single mode group 3 measured it in.
+- **Push is not a clock.** Across five windows: 0, 1, 5, 2, 2 events, cadence 575 ms to 2307 ms.
+  Decision 8's poll is right; anything reading push as a rate sees multi-second gaps.
 
 ### Block 3C — seven rounds, and what they cost to learn
 
