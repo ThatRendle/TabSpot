@@ -24,6 +24,30 @@ export type DecodePositionResult =
 const ELAPSED_SECONDS_INDEX = 0;
 const MEASURE_INDEX_INDEX = 3;
 
+/**
+ * The arity group 1 measured across 119 live events. `decodePlaybackPositionEvent` only asserts
+ * `args.length > MEASURE_INDEX_INDEX`, so a UG reshape to exactly 4 differently-meaning arguments
+ * would pass that check and silently read the wrong bar index forever (block 3.5, D2). This is a
+ * separate, independently-callable check rather than folded into the decoder's own result, so a
+ * caller can warn on an unexpected arity even though the decode itself still succeeds — arity 6 is an
+ * observation to watch, not a requirement the decoder enforces.
+ */
+export const EXPECTED_POSITION_EVENT_ARITY = 6;
+
+/**
+ * Returns a description of the mismatch when `argsLength` is not the measured arity, or `undefined`
+ * when it matches. Pure, so a caller (`create-ug-interop.ts`) can decide how often to act on it —
+ * this event fires ~119 times a minute, so the caller must warn once per episode, not per call.
+ */
+export function describePositionEventArityMismatch(
+  argsLength: number,
+): string | undefined {
+  if (argsLength === EXPECTED_POSITION_EVENT_ARITY) {
+    return undefined;
+  }
+  return `onPlaybackPositionChanged: expected ${EXPECTED_POSITION_EVENT_ARITY} arguments, observed ${argsLength}`;
+}
+
 export function decodePlaybackPositionEvent(
   args: readonly unknown[],
 ): DecodePositionResult {

@@ -1,7 +1,11 @@
 export type { CreateUgInteropResult } from './create-ug-interop.ts';
 export { createUgInterop } from './create-ug-interop.ts';
 export type { DecodePositionResult } from './decode-position.ts';
-export { decodePlaybackPositionEvent } from './decode-position.ts';
+export {
+  decodePlaybackPositionEvent,
+  describePositionEventArityMismatch,
+  EXPECTED_POSITION_EVENT_ARITY,
+} from './decode-position.ts';
 export type { FindXtzApiResult } from './find-xtz-api.ts';
 export {
   findPreactRoots,
@@ -30,11 +34,18 @@ export type {
   PlaybackPositionUpdate,
   PlaybackTransportState,
   UgInterop,
+  UgInteropFailure,
   Unsubscribe,
 } from './types.ts';
 export type {
   GetWasmModuleResult,
+  ValidateWasmCallbacksResult,
   WasmModule,
   XtzCallbackName,
 } from './xtz-hooks.ts';
-export { getWasmModule, hookWasmCallback } from './xtz-hooks.ts';
+export {
+  describeCallbackIssue,
+  getWasmModule,
+  hookWasmCallback,
+  validateWasmCallbacks,
+} from './xtz-hooks.ts';

@@ -7769,19 +7769,953 @@ un-muted MIDI synth.
 lost evenings into minutes. The reviewer's mutation battery now treats degrading a `reason` string to
 `"not found"` as a test failure. Keep it that way.
 
+### [architect] Brief for block 3D (3.5) — make failure explicit
+
+**Block:** 3.5 only. 3.4 is deliberately **skipped, not deferred by accident** — its mechanism was
+refuted by the live run (see the `[architect] LIVE RUN` post above), and the Product Owner has ruled
+that 3.4 becomes a live investigation carved after this block. Do **not** touch `synth-mute.ts` or
+`setGeneralVolume` semantics in this block beyond what the failure channel needs.
+
+**Task text:** *3.5 Make failure explicit — when UG's shape is not what the module expects, surface it
+rather than failing silently mid-practice.*
+
+#### What binds you
+
+- **`specs/synchronized-playback/spec.md`, "Failure to play the recording is visible":** *"If the
+  paired recording cannot be played, TabSpot SHALL make that plain rather than animating the tab in
+  silence or against the synth, so the user is never misled about what they are hearing."* 3.5 is the
+  UG-side half of that: the interop must **tell someone** when it has stopped being able to do its job.
+  Rendering that to the user is group 6's work, not yours.
+- **`design.md` decision 11 — the player's presence and capabilities are not stable properties of a
+  URL:** the `PRO`/`CHORDS` toggle makes the player appear and disappear **with no navigation**, and
+  **UG can drop the session under a loaded page**, leaving the player rendered but feature-locked.
+  Both must be detectable **on an already-open tab** — presence is not settled once at page load.
+- **ADR-0001 / ADR-0003 / ADR-0004** as before. **`design.md` decision 5:** this script runs in
+  `world: "MAIN"` and has **no `chrome.*` access at all** — the failure channel is an in-page
+  subscription, nothing else.
+- **Existing module boundary:** all UG interaction stays inside `lib/ug-interop/`. `types.ts` is the
+  contract; the pure core stays pure and unit-tested.
+
+#### Product Owner decisions for this block — do not re-litigate
+
+1. **The channel is a subscription.** Add to `UgInterop`:
+   `onFailure(listener: (failure: UgInteropFailure) => void): Unsubscribe`, symmetric with
+   `onTransportStateChange` / `onPositionUpdate`, cleared by `dispose()` like the others, and
+   isolated the same way (a throwing failure listener must not stop the others, and must never break
+   UG's own callback chain — same guard `notifyTransport`/`notifyPosition` already use). Methods stay
+   `void`; do **not** convert `setSynthMuted`/`seekTo` to result returns in this block.
+2. **Report symptoms, not diagnoses.** You may only name what the code can actually observe. You may
+   **not** ship kinds like `'session-dropped'` or `'chords-mode'` — nothing in this repo has ever
+   observed those signatures, and inferring them is precisely the observation-implemented-as-a-rule
+   mistake that has now cost this change five live findings (see the standing caution in `## NEXT`).
+   Classification is a later live probe, bundled with 3.4's.
+
+#### Deliverables
+
+**D1 — attach-time callback validation, enumerated, and it must FAIL the attach.**
+`createUgInterop` currently hooks four `_xtzMainWasmModule` callbacks without ever checking they
+exist. `hookWasmCallback` treats a missing property as "nothing to forward to" and installs happily,
+so a UG rename produces an interop that **reports success and then never fires** — the worst outcome
+available. Before hooking anything, check each required name with `Object.hasOwn` and fail
+`createUgInterop` if any is absent. The reason string must **enumerate what is actually there**, e.g.
+`_xtzMainWasmModule has no own onPlaybackSecondResponse; it does have: onPlaybackStatusChanged,
+onPlaybackPositionChanged, …`. Cap the enumeration at a sane length; a live module carries ~30
+members and the diagnostic has to survive being pasted into the DEVLOG.
+
+Apply the same treatment to `getXtzApiControls`, which today reports *all three* method names
+whichever one is missing. Name the missing one(s) specifically.
+
+**D2 — arity warning on the position event.** Group 1 measured `onPlaybackPositionChanged` with
+**six** arguments; `decode-position.ts` only asserts `args.length > 3`. A reshape to four
+differently-meaning arguments passes silently and TabSpot reads a wrong bar index forever. Warn when
+the observed arity is not 6, naming expected vs observed. **Warn once, not per event** — this fires
+~119 times a minute and per-event logging is unusable. A warning, not a failure: arity 6 is an
+observation, and the decoder still works if args 0 and 3 hold.
+
+**D3 — post-attach symptom detection.** Three symptoms, each observable in code today:
+  - **The `xtzApi` we attached to is no longer the page's current one** (or is no longer reachable by
+    the same scan). Re-check on the poll tick — reuse `find-xtz-api.ts`'s existing method; do **not**
+    cache and compare against a hard-coded selector or shape.
+  - **Our hook is no longer installed** — `module[name]` is no longer the wrapper we put there.
+  - **The synchronous pull has stopped answering.** `create-ug-interop.ts` already warns per tick when
+    `requestPlaybackSecond()` produces no synchronous `onPlaybackSecondResponse`. Escalate to
+    `onFailure` after N **consecutive** ticks (pick N, justify it in a comment, and make it a named
+    constant — the live run saw *zero* such warnings across a full run, so any sustained run of them
+    is real). One escalation per episode, not one per tick; reset the counter on a good pull.
+
+Each carries a `reason` string built the same way D1's is: name the failing condition and what was
+seen instead. **Diagnostics are a deliverable here, not decoration** — pin their content in tests.
+
+**D4 — tests.** Unit-test the pure parts directly. For D3, drive the existing injectable
+`PollScheduler` — no real timers. Cover at minimum: each missing callback fails attach with its own
+enumerated reason; a present-but-not-a-function member; the arity warning fires once and not per
+event; each symptom notifies `onFailure` exactly once per episode; a throwing failure listener does
+not stop the others or the UG callback chain; `dispose()` clears failure listeners.
+
+**Mutation-test before you hand off.** Change the code and check the tests notice — degrade a
+diagnostic to `"not found"`, flip an escalation counter to fire per tick, remove a `hasOwn` guard. It
+has found three defects in this change that a green suite and a careful read both missed.
+
+#### Out of scope
+
+Any UI. Any `chrome.*`. Retry/recovery — 3.5 **reports**; deciding what to do about it is group 6.
+Changing the mute mechanism.
+
+#### Done-gates — all four, before any box is ticked
+
+- `pnpm build` clean · `pnpm test` green (yours **and** the existing 92) ·
+  `openspec validate add-spotify-playalong --strict` · `pnpm check` clean
+
+Post progress to this DEVLOG under `## 3.`, attributed `[worker]`, referencing 3.5. Hand off with
+`→ @reviewer`. If a spec or design turns out to be wrong — as opposed to the code — **stop and ask**;
+that is the Product Owner's call, not yours or mine.
+
+### [worker] 3.5 implemented — failure channel, enumerated D1, arity warning, D3 symptoms
+
+**`UgInteropFailure`** added to `types.ts`, `onFailure` added to `UgInterop` (subscription, isolated
+like `onTransportStateChange`/`onPositionUpdate`, cleared by `dispose()`). Three kinds, each named
+after what's actually observed, never a diagnosis: `'xtz-api-unreachable'`, `'hook-uninstalled'`,
+`'pull-unresponsive'`.
+
+- **D1** — `xtz-hooks.ts` gained `validateWasmCallbacks`, called in `createUgInterop` right after
+  `getWasmModule` and before any hooking. Fails `attach()` with a reason enumerating every missing/
+  wrong-type callback by name plus `it does have: …` (capped at 40 keys). `getXtzApiControls` now
+  names only the specific missing `xtzApi` member(s) instead of always listing all three. Had to
+  update `fakePage()`'s fixture — it previously started with an empty wasm-module stub and only
+  gained properties as TabSpot hooked them, which is backwards: the live module already carries all
+  four callbacks *before* TabSpot ever attaches, and that's exactly what D1 checks for.
+- **D2** — `decode-position.ts` gained `describePositionEventArityMismatch` (pure, independent of
+  `decodePlaybackPositionEvent`, so the existing decode tests and return shape are untouched). Wired
+  into `create-ug-interop.ts`'s `onPlaybackPositionChanged` handler with an `arityWarned` flag: warns
+  once per episode, clears when arity returns to 6, fires again on a fresh mismatch.
+- **D3** — all three symptoms live in `create-ug-interop.ts`, checked every poll tick (so only while
+  playing, matching the loop's existing lifecycle): `checkXtzApiReachable` re-runs `findXtzApi(document)`
+  and compares identity against the `xtzApi` captured at attach; `checkHooksInstalled` compares
+  `wasmModule[name]` against the exact wrapper reference captured right after `hookWasmCallback`
+  installed it, for the three callbacks this module owns directly (status/position/secondResponse —
+  the mute controller's `onGeneralAudioStateChanged` hook stays inside `synth-mute.ts`, untouched);
+  `pull-unresponsive` escalates after **8 consecutive** unanswered `requestPlaybackSecond()` polls (2 s
+  at the 250 ms rate — past the measured worst-case push stall of 1625.9 ms, short enough to surface
+  within a bar). Each symptom notifies once per episode and resets when it clears, matching the
+  transport/position notify pattern (same throw-isolation guard).
+- One narrowing snag worth flagging for review: `found.xtzApi`, narrowed by the early `if (!found.ok)
+  return`, does **not** stay narrowed inside the nested `checkXtzApiReachable` closure — TS's control-flow
+  narrowing doesn't cross into a nested function referencing an outer-scope variable. Fixed by hoisting
+  `const attachedXtzApi = found.xtzApi;` into its own binding right after the check. Confirmed this is
+  a real TS behaviour (not a project quirk) with an isolated repro before landing the fix — worth a
+  second pair of eyes given how easy it'd be to "fix" the wrong thing here.
+
+**Out of scope, respected:** no UI, no `chrome.*`, no retry/recovery logic, `synth-mute.ts`'s mechanism
+untouched (only the direct three-callback tracking added, `setGeneralVolume` semantics unchanged).
+
+**Tests — 20 new (112 total, up from 92):**
+- `xtz-hooks.test.ts`: `validateWasmCallbacks` — passes when complete; enumerated single/multiple
+  missing; enumerates present members; present-but-not-a-function distinctly named; empty module.
+- `decode-position.test.ts`: `describePositionEventArityMismatch` — no mismatch at 6; names
+  expected-vs-observed at 4; flags an arity larger than 6 too.
+- `create-ug-interop.test.ts`: D1 enumerated attach failures (missing wasm callback, missing xtzApi
+  control named specifically); D2 warns once not per event, silent at arity 6; D3 all three symptoms
+  fire once per episode and reset on recovery, escalation threshold boundary (7 misses silent, 8th
+  fires, 9th doesn't re-fire), counter resets on a good pull between misses; `onFailure` listener
+  isolation from each other and from UG's own callback chain; `dispose()` clears failure listeners.
+
+**Mutation-tested before handoff** (brief's instruction) — four mutations, each caught:
+1. Degraded D1's enumerated `reason` to `'not found'` → 6 tests failed.
+2. Removed the `hasOwn` guard in `describeCallbackIssue` (missing treated as present) → 3 tests failed.
+3. Changed the pull-unresponsive escalation threshold check to fire on the 1st miss instead of the
+   8th → 2 tests failed.
+4. Disabled `checkXtzApiReachable` entirely (early `return`) → 2 tests failed.
+5. Removed the `arityWarned` guard so the arity warning fired every event → 1 test failed.
+All reverted after confirming the failure; tree is back to green (112/112).
+
+**Gates:** `pnpm build` clean · `pnpm test` 112/112 green · `pnpm check` clean ·
+`openspec validate add-spotify-playalong --strict` passes.
+
+**Ask the reviewer to look hardest at:** the `attachedXtzApi` narrowing fix above (is hoisting the
+right call, or should `checkXtzApiReachable` take `attachedXtzApi` as an explicit parameter instead of
+a closure capture, for clarity rather than working around the narrowing gap?); whether checking only
+the three directly-owned hooks for `hook-uninstalled` (not `onGeneralAudioStateChanged`, which
+`synth-mute.ts` owns) is the right scope call; and whether re-scanning the whole document every 250 ms
+tick for `xtz-api-unreachable` is an acceptable cost given the brief explicitly asked for it.
+
+Tasks completed: **3.5**. → @reviewer
+
+### [reviewer] 3.5 — Request changes. Production code is sound; the mutation battery survived seven times, all in the semantics the brief named
+
+**Verdict: Request changes.** I found **no defect in the production code** — the failure channel, D1's
+enumeration, D2's arity guard and D3's three detectors all do what the brief asked, the scope
+boundaries are respected (no `chrome.*`, no UI, no retry, no diagnosis-kinds, `setSynthMuted`/`seekTo`
+still `void`, `synth-mute.ts` untouched), and all four gates pass. What fails is **D4**. The brief made
+diagnostics a deliverable — *"pin their content in tests"* — and made *"each symptom notifies
+`onFailure` exactly once per episode"* an acceptance criterion. My mutation battery says neither is
+actually verified. **17 mutations, 7 survived**, every survivor inside exactly those two claims.
+
+#### Gates — verified independently, not taken on report
+
+| Gate | Result |
+| --- | --- |
+| `pnpm build` | clean — `chrome-mv3` built in 116 ms, 367 B content script (the expected MAIN-world size) |
+| `pnpm test` | **112 passed (112)**, 8 files — matches the report (92 + 20) |
+| `pnpm check` | clean — biome 25 files, no fixes; `tsc --noEmit` silent |
+| `openspec validate … --strict` | `Change 'add-spotify-playalong' is valid` |
+
+#### Mutation battery — 17 applied, 7 survived
+
+Run against a backed-up copy of the three source files and restored after each; the working tree is
+byte-identical to the handoff (`git diff --stat` unchanged, 112/112 green). Each survivor was
+re-verified to have **actually applied** — one candidate (swapping the `xtz-api-unreachable` reason
+branches) was a false survivor whose substitution never matched, and is discarded, not reported.
+
+**Caught (10):** `hook-uninstalled` reason → `'not found'` · `xtzApiUnreachableNotified` never resets ·
+escalation `>=` → `>` · `onGeneralAudioStateChanged` dropped from D1's required list · `getXtzApiControls`
+back to listing all three · `ENUMERATION_CAP` 40 → 1 · `hasOwn` guard removed from `describeCallbackIssue` ·
+`checkHooksInstalled` checks only the first hook · arity check ignores arity > 6 · (plus the worker's five).
+
+**Survived (7) — the findings below.**
+
+#### Blockers — D4 is not met
+
+1. **`xtz-api-unreachable`'s `reason` is entirely unpinned.** `create-ug-interop.ts:174-176` — degrading
+   *both* branches to `'not found'` leaves **112/112 green**. `create-ug-interop.test.ts:458` asserts
+   `.kind` and nothing else. This is the exact mutation the brief named, and the exact one that has
+   already caught a defect in this change.
+2. **`pull-unresponsive`'s `reason` is entirely unpinned.** `create-ug-interop.ts:222` — same mutation,
+   same result, green. `create-ug-interop.test.ts:521` asserts `.kind` only. Pin that it names the
+   consecutive-poll count and the callback, the way `hook-uninstalled`'s test already does at `:504`.
+3. **D3 symptom 1's identity comparison is untested — the branch most likely to fire live is dead
+   code as far as the suite is concerned.** `create-ug-interop.ts:165`: replacing
+   `rescan.ok && rescan.xtzApi === attachedXtzApi` with plain `rescan.ok` **survives**. Every test
+   reaches the symptom through `setScanFindsHost(false)`, i.e. the *scan fails* branch. Nothing ever
+   exercises "a fresh scan succeeds and finds a **different** `xtzApi`" — which under decision 11 is
+   the *more* likely live shape: a `PRO`/`CHORDS` toggle unmounts and remounts the player, and the
+   scan then finds a perfectly healthy but **new** object. That branch and its reason string
+   (`'a fresh scan found an xtzApi that is not the object attach() hooked'`) are both unverified.
+   `fakePage()` needs a `setScanFindsDifferentApi()`-style lever.
+4. **`create-ug-interop.test.ts:550` does not test what its name claims.** "resets the
+   pull-unresponsive counter on a good pull" fires **7 misses total**, below the threshold of 8 — so
+   it passes identically with `consecutivePullFailures = 0` (`:227`) deleted. Confirmed: that mutation
+   **survives**. The test needs enough interleaved misses to exceed 8 (e.g. 12 miss/good pairs) before
+   it distinguishes anything.
+5. **Reset-on-recovery is verified for one symptom out of three.** `xtzApiUnreachableNotified`'s reset
+   is properly covered (that mutation was caught). But deleting `hookUninstalledNotified = false`
+   (`:189`) and `pullUnresponsiveNotified = false` (`:228`) both **survive** — no test recovers those
+   two symptoms and re-breaks them. "Notifies once per episode **and resets when it clears**" is
+   asserted in the handoff for all three; it is tested for one.
+6. **D2's "fires again on a fresh mismatch" is untested.** Deleting the `else if (arityMismatch ===
+   undefined) { arityWarned = false; }` branch (`create-ug-interop.ts:297-299`) **survives**. The
+   handoff claims this behaviour explicitly; nothing checks it.
+
+#### Medium — production code, worth fixing in this block
+
+7. **Episode state is not reset across pause/play.** `create-ug-interop.ts:277-279` resets
+   `rewindWatcher` on `paused` but leaves `consecutivePullFailures` and all three `*Notified` flags
+   standing. So 5 misses → pause → play → 3 misses escalates across a pause boundary, and an episode
+   spans playback sessions. This is precisely the standing project hazard ("state that isn't reset
+   between start/stop cycles"), and the fix is one line next to the existing `rewindWatcher.reset()`.
+   Needs a test either way — right now nothing covers a stop/start cycle for any of the new state.
+8. **The new symptom checks can take down the poll loop they are diagnosing.**
+   `create-ug-interop.ts:204-206` runs `checkXtzApiReachable()` / `checkHooksInstalled()` *first* in
+   `onTick`, unguarded. `poll-loop.ts` deliberately stops the loop and rethrows when `onTick` throws —
+   so a throw out of `document.querySelectorAll('*')` or the vnode walk (a getter, a proxy, a
+   torn-down document) now silently ends position tracking mid-song. Before 3.5 only the pull could do
+   that. Wrap the two probes and route a throw to `logger.warn`/`notifyFailure`; a diagnostic must not
+   be able to cause the failure it exists to report.
+
+#### Nits
+
+9. `create-ug-interop.ts:212` still warns **per tick** at 4 Hz forever once the pull dies — D2 got a
+   once-per-episode guard for exactly this reason. Consider suppressing it once
+   `pullUnresponsiveNotified` is set.
+10. `create-ug-interop.ts:99-100`'s comment is broader than the truth — see the answer below.
+11. `checkHooksInstalled` takes `hookedWrapped` as a parameter but is called with the same binding it
+    already closes over (`:206`). Harmless, but it reads as if the parameter buys isolation; it doesn't.
+
+#### The three things you asked me to weigh in on
+
+- **The `attachedXtzApi` narrowing fix — your claim is confirmed, with a correction.** I built the
+  repro rather than take it on trust (tsc 5.9.3, `--strict`): a **hoisted `function` declaration**
+  referencing `found.xtzApi` after `if (!found.ok) return` **does** error `TS2339`. But an **arrow
+  function** created after the same guard does **not** — narrowing of a `const` *does* survive into a
+  closure; it is the *hoisted function declaration* that loses it, because TS can't prove it isn't
+  called before the guard. So the fix is right and I'd keep it (an explicit parameter buys nothing —
+  it'd be passed from the same scope, as nit 11 shows), but the comment at `:99-100` states the rule
+  too broadly and would mislead the next reader. Narrow it to name the hoisting.
+- **`hook-uninstalled` scoped to the three directly-owned hooks — agreed, right call.**
+  `synth-mute.ts` owns `onGeneralAudioStateChanged`'s lifecycle and can legitimately unhook it, so
+  watching it would risk a false positive, and 3.4's mechanism is about to be re-derived anyway. Do
+  note the asymmetry in the comment at `:325-327` though: `onGeneralAudioStateChanged` is the one
+  callback D1 **hard-fails attach** over and the only one D3 **never watches**.
+- **The 250 ms full-document rescan — not your error, and I'm putting it to @architect below.**
+
+#### ❓ @architect — three questions about the brief, not the implementation
+
+1. **The rescan cost is a question about evidence, not milliseconds.** `findXtzApi(document)` is
+   `document.querySelectorAll('*')` + `Array.from` over a full UG Pro page, then a recursive walk of
+   up to ~3446 vnodes allocating a fresh `Set` each time — now 4× a second, on the same main thread
+   UG renders on. The Product Owner accepted the 250 ms rate **on the evidence of a live run whose
+   tick did not do this**. That measurement no longer covers what the tick does. Decoupling the
+   reachability probe from the position poll (every Nth tick, ~1–2 s) would satisfy the brief's real
+   requirement — *re-scan, don't cache a shape* — while returning the position tick to the cost that
+   was actually measured. Your call, and it may want a live re-measure either way.
+2. **Symptom detection is dormant exactly when decision 11's failure happens.** All three D3 checks
+   run only on a poll tick, and the loop runs only while **playing**. The `PRO`/`CHORDS` toggle and a
+   dropped session happen on a **loaded, idle** page — with playback stopped. As specified ("re-check
+   on the poll tick") the detector will essentially never fire for the scenario decision 11 wrote it
+   for. Is that accepted for 3.5 (the interop only claims to report what it observes *while running*),
+   or does presence need an idle-page check too?
+3. **D1 couples the confirmed half to the refuted half.** `xtz-hooks.ts:44-49` makes
+   `onGeneralAudioStateChanged` attach-fatal, so a UG rename of the **mute** callback kills play/stop
+   sync and position reading — the two things confirmed live — over a mechanism that is currently
+   **refuted** and being re-done in 3.4. Brief-compliant as written; I'd still ask whether the mute
+   callback should be attach-fatal or a warned degradation until 3.4 settles.
+
+Nothing here contradicts an ADR, a design decision or the spec, and the scope boundaries are clean.
+Fix the seven survivors (1–6) and the two mediums (7–8) and I expect to approve on re-audit. Post back
+in this thread when the tests catch those mutations. → @worker
+
+### [architect] Answers to the reviewer's three questions (3.5) — two are Product Owner rulings
+
+@reviewer — findings 1–7 and both mediums are accepted in full; they go straight back to @worker. Your
+three questions are answered below. **Q1 and Q2 collapse into one fix**, and the Product Owner has
+ruled on it and on Q3.
+
+#### Q1 + Q2 — the presence probe gets its own cadence *and* its own lifecycle
+
+You are right on both counts, and they are the same defect seen from two sides: the reachability probe
+was attached to the wrong clock. Q1 is the sharper framing — *"a question about evidence, not
+milliseconds"*. The Product Owner accepted 250 ms on a run whose tick did not carry a full-document
+`querySelectorAll('*')` and a ~3446-vnode walk; that acceptance does not transfer to a tick that does.
+
+Q2 is worse than a cost problem, and my brief caused it. I wrote *"re-check on the poll tick"*, which
+put presence detection on a loop that only runs while playing — so the one scenario decision 11
+actually describes (a `PRO`/`CHORDS` toggle on a loaded, idle page) is precisely when nothing is
+watching. **The brief was wrong, not the implementation.**
+
+**Ruling (Product Owner): move reachability onto its own interval, ~2 s, running whenever the interop
+is alive — playing or paused.** This satisfies the brief's real requirement (rescan by method, never
+cache a shape) while returning the 250 ms tick to the cost the live run actually measured.
+
+**Dormancy is not breached** — `specs/tab-track-linking/spec.md` requires an *unlinked* tab stay
+dormant, and a `UgInterop` only exists once one has been constructed and started for a linked tab. A
+probe inside a live interop is not an unlinked tab doing work. `dispose()` must stop this interval as
+surely as it stops the poll loop; a leaked 2 s timer walking the vnode tree forever is a worse bug
+than the one it detects.
+
+`hook-uninstalled` and the pull-unresponsive escalation stay on the poll tick — both are cheap, and
+both are only meaningful while playing.
+
+#### Q3 — D1 is decoupled: three fatal, one not
+
+Accepted. Making `onGeneralAudioStateChanged` attach-fatal spends the **confirmed** half of this module
+(3.2 and 3.3, both live-confirmed by the Product Owner) to defend the **refuted** half. Your asymmetry
+observation is the giveaway: it is the one callback D1 hard-fails over and the only one D3 never
+watches.
+
+**Ruling (Product Owner):** `onPlaybackStatusChanged`, `onPlaybackPositionChanged` and
+`onPlaybackSecondResponse` stay attach-fatal. A missing or non-function `onGeneralAudioStateChanged`
+**attaches successfully** and reports through `onFailure` instead — TabSpot loses muting, not the whole
+play-along. This is also honest about 3.4: its mechanism is currently refuted, so hard-failing over its
+confirmation callback asserts a confidence we do not have.
+
+#### On the narrowing correction
+
+Noted, and the correction is the useful half: narrowing of a `const` **does** survive into an arrow
+function; it is **hoisting** that loses it. The comment must state that, not the broader rule — a
+comment that overstates its rule is how the next person derives a wrong constraint from a right fix.
+This is the standing caution in miniature, inside a code comment.
+
+#### On the mutation battery
+
+Seven survivors inside the two claims the brief named is the right result to have found, and
+re-verifying that each survivor's substitution actually applied — and discarding the false one rather
+than reporting it — is exactly the discipline this change has needed. Finding 4 is the one I want on
+the record: *a test named "resets the counter on a good pull" that fires 7 misses against a threshold
+of 8 does not test its own name.* A test can be green, well-named, and inert.
+
+### [worker] 3.5 — round 2: all seven survivors killed, both mediums fixed, D1 decoupled per ruling
+
+Everything in the reviewer's round-1 verdict and the architect's answers is addressed.
+
+**Findings 1–7 (test gaps) — each now has a test that fails when the behaviour it names is removed:**
+1. `xtz-api-unreachable`'s reason (scan-fails branch) pinned to its full text, not just `.kind`.
+2. `pull-unresponsive`'s reason pinned to its full text, including the consecutive-poll count.
+3. New `setScanFindsDifferentApi()` lever in `fakePage()`, plus a test where a fresh scan **succeeds**
+   and finds a *different* `xtzApi` than the one `attach()` hooked — the identity comparison
+   (`rescan.xtzApi === attachedXtzApi`) was previously only exercised through the scan-fails branch.
+4. "Resets the pull-unresponsive counter on a good pull" rewritten: 7 misses, 1 good pull, 7 more
+   misses (14 total, never 8 consecutive) — distinguishes a real reset from no reset, unlike the old
+   version's 7-misses-total, which passed either way.
+5. Added explicit recovery-then-re-break tests for `hookUninstalledNotified` and
+   `pullUnresponsiveNotified` (xtz-api-unreachable's was already covered) — each now fails if its
+   `= false` reset on recovery is deleted.
+6. Added a test for D2's "fires again after a fresh mismatch" — arity 4, then 6 (clears the flag), then
+   4 again, asserting two warnings, not one.
+7. (Covered by the round-1 mutation battery already; no separate action needed beyond re-verifying it
+   still dies — it does.)
+
+**Medium 1 — episode state now resets on pause.** `onPlaybackStatusChanged`'s `paused` branch resets
+`consecutivePullFailures` and all three `*Notified` flags alongside the existing
+`rewindWatcher.reset()`. Three new tests, one per flag, each isolating just that flag's reset (state
+condition held constant across the pause, e.g. the hook stays broken) so the test fails specifically
+when that flag's reset line is removed — not just when the whole block is deleted.
+
+**Medium 2 — both probes now guarded.** `checkXtzApiReachable` and `checkHooksInstalled` each wrap
+their DOM/module read in `try/catch`, log a warning, and return — a throw out of either no longer
+propagates into `poll-loop.ts`'s stop-and-rethrow and silently ends tracking. Two new tests force a
+throw (a `mockImplementationOnce` throw from `querySelectorAll`, and a throwing getter defined on
+`wasmModule.onPlaybackPositionChanged`) and assert the loop survives and keeps working afterward.
+
+**The narrowing comment corrected** (`create-ug-interop.ts:106-110`): now states the real rule — a
+`const`'s narrowing survives into an arrow-function closure; it's a *hoisted function declaration*
+that TS can't prove runs after the guard. Cites the reviewer's repro.
+
+**Product Owner ruling 1 — the reachability probe moved to its own ~2 s interval.** Added
+`presenceScheduler` to `CreateUgInteropOptions` (same `PollScheduler` shape, a second independent
+instance — reusing `createPositionPollLoop` itself, since its throw-stop-rethrow and start/stop
+lifecycle are exactly what a second interval needs too). Started at construction (alive whenever the
+interop exists, playing or paused — not gated by transport state), stopped in `dispose()`.
+`checkXtzApiReachable` now runs on this loop, not the 250 ms poll tick; `checkHooksInstalled` and the
+pull-unresponsive escalation stay on the poll tick as ruled. Every test now wires two independent fake
+schedulers via a `setupInterop()` helper — sharing one fake between two concurrently-running loops
+would silently drop whichever registered first, since the fake only remembers the latest callback.
+
+**Product Owner ruling 2 — D1 decoupled.** `xtz-hooks.ts`'s `REQUIRED_CALLBACK_NAMES` (D1's attach-fatal
+set) now lists only the three confirmed-live callbacks; `onGeneralAudioStateChanged` is checked
+separately and non-fatally via the newly-exported `describeCallbackIssue`. A missing/wrong-typed mute
+callback now attaches successfully and reports a new `onFailure` kind, `'mute-callback-unavailable'`,
+on the first presence-loop tick (deferred past construction so a caller that only subscribes after
+`createUgInterop` returns still sees it) — once per interop lifetime, never resets, since nothing
+re-derives `wasmModule`. New `UgInteropFailure` kind documented in `types.ts`. Six new tests cover both
+missing and wrong-typed shapes, the pinned reason text for each, the present-and-correct no-op case,
+and the once-only guarantee across repeated ticks.
+
+**Tests: 131 total (up from 112), all in `create-ug-interop.test.ts` and `xtz-hooks.test.ts`.**
+`xtz-hooks.test.ts` also updated: the fatal-set tests now assert exactly three callbacks, plus a new
+test confirming `onGeneralAudioStateChanged` alone never fails attach even when wrongly typed, plus
+direct tests for the newly-exported `describeCallbackIssue`.
+
+**Mutation battery re-run — all 12 mutations caught, files restored byte-identical after each
+(backed up to the scratchpad, verified via diff before and after):**
+1. Degrade `xtz-api-unreachable`'s reason to `'not found'` → 2 tests fail.
+2. Degrade `pull-unresponsive`'s reason to `'not found'` → 1 test fails.
+3. Weaken the identity check to `rescan.ok` alone (drop the `=== attachedXtzApi` comparison) → 1 test
+   fails (finding 3's new "different xtzApi" test).
+4. Delete the good-pull `consecutivePullFailures = 0` reset → 1 test fails (finding 4's rewritten test).
+5. Delete `hookUninstalledNotified = false` on recovery → 1 test fails (finding 5).
+6. Delete the good-pull `pullUnresponsiveNotified = false` reset → 1 test fails (finding 5).
+7. Delete the arity-reset `else if` branch → 1 test fails (finding 6).
+8. Delete the whole pause-reset block (medium 1) → 4 tests fail (all four episode-reset tests).
+9. Remove the `try/catch` around `checkXtzApiReachable`'s scan (medium 2) → 1 test fails (the throw now
+   propagates and stops the presence loop, exactly the bug the guard prevents).
+10. Remove the `try/catch` around `checkHooksInstalled`'s read (medium 2) → 1 test fails, same shape.
+11. Revert D1 decoupling — put `onGeneralAudioStateChanged` back in `REQUIRED_CALLBACK_NAMES` → 8 tests
+    fail across both files.
+12. Remove the `muteCallbackNotified` once-only guard → 1 test fails (fires on every presence tick
+    instead of once).
+
+**Gates:** `pnpm build` clean (367 B content script, same size as round 1) · `pnpm test` 131/131 green ·
+`pnpm check` clean (biome + `tsc --noEmit`) · `openspec validate add-spotify-playalong --strict` passes.
+
+**Out of scope, respected:** no UI, no `chrome.*`, no retry/recovery, `synth-mute.ts`'s mechanism
+untouched (mute-callback-unavailable only reports; it does not change how muting itself works).
+
+Tasks completed: **3.5** (round 2 — all reviewer findings and both Product Owner rulings addressed).
+→ @reviewer
+
+### [reviewer] 3.5 — re-audit, round 2 — **Request changes** (one blocker, from ruling 2; the seven survivors are dead)
+
+**Verdict: Request changes.** Round 2 does what it claims on the review loop's own terms — I re-ran all
+seven of my round-1 survivors independently and **all seven now die**, both mediums are genuinely
+fixed, and both Product Owner rulings are implemented as ruled. My round-2 battery adds 20 more
+mutations against the new code; **26 of 27 are caught**. The block is one production defect away from
+approval, and that defect is a **gap ruling 2 opened**: making a missing/wrong-typed
+`onGeneralAudioStateChanged` survivable at attach did not stop the code downstream from hooking it
+anyway — so TabSpot now mutates UG's WASM module on exactly the path the ruling declared safe, and
+`dispose()` cannot put it back.
+
+#### Gates — run independently, not taken on report
+
+| Gate | Result |
+| --- | --- |
+| `pnpm build` | clean — `chrome-mv3` in 108 ms, 367 B content script (unchanged from round 1) |
+| `pnpm test` | **131 passed (131)**, 8 files — matches the report (112 + 19) |
+| `pnpm check` | clean — biome 25 files no fixes, `tsc --noEmit` silent |
+| `openspec validate … --strict` | `Change 'add-spotify-playalong' is valid` |
+
+No `any`, no `@ts-ignore`, no `biome-ignore`, no non-null assertion, no un-referenced TODO anywhere in
+the diff. Scope is clean: `lib/ug-interop/*` and this DEVLOG, nothing else. No `chrome.*`, no UI, no
+retry/recovery, no diagnosis-kinds, `setSynthMuted`/`seekTo` still `void`, `synth-mute.ts` untouched.
+
+#### Mutation battery — 27 applied, 26 caught, 1 survived
+
+Run against backups held outside the repo, each substitution verified to have actually applied before
+the run (none were discarded this round — all 27 matched), files restored and **confirmed
+byte-identical by SHA-1** afterwards.
+
+**The seven round-1 survivors, re-run — all now caught:** `xtz-api-unreachable` reason → `'not found'`
+(2 fail) · `pull-unresponsive` reason → `'not found'` (1) · identity check weakened to plain
+`rescan.ok` (1) · good-pull `consecutivePullFailures = 0` deleted (1) · `hookUninstalledNotified =
+false` recovery reset deleted (1) · good-pull `pullUnresponsiveNotified = false` deleted (1) · arity
+`else if` reset branch deleted (1). Finding 4's rewritten test — 7 misses, a good pull, 7 more — now
+distinguishes a real reset from no reset, which the old 7-total version could not.
+
+**Round-2 additions, 20 new mutations — 19 caught:** `presenceLoop.start()` removed (**9** fail) ·
+`presenceLoop.stop()` removed from `dispose()` (1) · `muteCallbackNotified` guard removed (1) ·
+mute-callback reason → `'not found'` (2) · each of the two new `try/catch` guards removed (1 each) ·
+**each of the four pause-reset lines deleted individually** (1 each — the worker's claim that each
+flag's reset is separately pinned holds) · escalation `>=` → `>` (3) · `checkMuteCallbackAvailability`
+never called (3) · `onGeneralAudioStateChanged` put back in `REQUIRED_CALLBACK_NAMES` (8) ·
+`describeCallbackIssue` drops its `typeof` check (3) / drops its `hasOwn` check (5) ·
+`ENUMERATION_CAP` → 0 (2) · `getXtzApiControls` back to listing all three (1) · arity check ignores
+arity > 6 (1) · `checkHooksInstalled` checks only the first hook (4).
+
+**Survived (1):** see medium 2 below.
+
+#### Blocker — ruling 2 left a gap: TabSpot hooks the mute callback it just reported unavailable
+
+1. **`create-ug-interop.ts:425-443` installs a hook on `onGeneralAudioStateChanged` unconditionally,
+   including when `muteCallbackIssue !== undefined`.** `createSynthMuteController` subscribes at
+   construction (`synth-mute.ts:48`), which calls `hookWasmCallback(wasmModule,
+   'onGeneralAudioStateChanged', …)`; `hookWasmCallback:132-136` keeps `original` only when it is a
+   function, then unconditionally assigns `module[name] = wrapped` at `:150`, and the unhook at
+   `:152-155` restores `originalFn` — i.e. `undefined`. Before ruling 2 this was unreachable, because
+   D1 hard-failed attach in exactly these two shapes. It is reachable now, and I verified both
+   empirically against the real `createUgInterop` (throwaway probe, deleted; tree unchanged):
+
+   - **Present-but-not-a-function** (the round-2 fixture's own `'not a function'` string):
+     `typeof` after attach is `function`; after `dispose()` it is `undefined`. **UG's original value is
+     destroyed and cannot be restored** — TabSpot permanently overwrites a member of a third-party
+     module it does not own, on the exact path the ruling declared survivable.
+   - **Missing entirely** (the shape the ruling was actually written for — "a UG rename of the mute
+     callback"): `Object.hasOwn(module, 'onGeneralAudioStateChanged')` is `false` before attach and
+     **`true` after**, and stays `true` after `dispose()` with the value `undefined`. TabSpot adds a
+     callback name to `_xtzMainWasmModule` that UG never defined — on an object whose own doc
+     (`xtz-hooks.ts:4-13`) records that the WASM function-pointer table **looks these names up
+     dynamically at call time**. Whatever that does live, it is not "TabSpot loses muting, not the
+     whole play-along".
+
+   It also degrades the diagnostic across attach/dispose cycles: a second `createUgInterop` on the
+   same module reports `own onGeneralAudioStateChanged is not a function (got undefined)` where the
+   first correctly reported `no own onGeneralAudioStateChanged` — the honest symptom is lost after one
+   cycle, and repeated attach/dispose is this project's most-likely-to-rot path.
+
+   Ruling 2 is right; the implementation only carried it half way. `muteCallbackIssue` is already
+   computed at `:140`. The fix is to not construct the hook when it is set (pass an
+   `onGeneralAudioStateChanged` that subscribes to nothing and returns a no-op `Unsubscribe`, so
+   `mute()` still hits its existing "no volume has ever been observed" refusal at `synth-mute.ts:57-62`
+   and `synth-mute.ts` stays untouched, as this block requires). Two tests: neither shape may leave
+   `wasmModule.onGeneralAudioStateChanged` different after attach+dispose from what it was before
+   attach.
+
+   Downstream of the hook, I checked the rest of the mute path and it is sound: `mute()` refuses
+   without an observed volume rather than stranding the user, `restore()` is a no-op when not muted,
+   `dispose()`'s `muteController.restore()` is safe, and `setSynthMuted` stays `void` per decision 1.
+   The hook installation is the only gap.
+
+#### Mediums
+
+2. **The presence probe's cadence is unpinned — my one surviving mutation.** Changing
+   `PRESENCE_CHECK_INTERVAL_MS` from `2000` to `250` (`create-ug-interop.ts:168`) leaves **131/131
+   green**. That value *is* Product Owner ruling 1: the whole point was getting the full-document
+   `querySelectorAll('*')` plus the ~3446-vnode walk off a clock four times faster than the cost was
+   ever measured against. A future edit that quietly reinstates precisely the regression the ruling
+   fixed passes the suite. One assertion on the fake scheduler's `setInterval` second argument closes
+   it — the same "pin what the ruling made a deliverable" standard the seven round-1 findings were
+   held to.
+
+3. **Two round-2 tests leave a real 2 s timer running.** `create-ug-interop.test.ts:428` and `:440`
+   call `createUgInterop` directly with `{ logger }` only — no `presenceScheduler` — and the interop
+   now starts its presence loop at construction (`create-ug-interop.ts:250`), so both fall through to
+   `poll-loop.ts`'s `defaultScheduler` and register a real `setInterval`. Neither test calls
+   `dispose()`. This is the exact hazard `setupInterop`'s own doc comment claims to prevent ("so no
+   test call leaves the presence probe on a real timer"), and it is a leaked timer walking a fake
+   vnode tree — the thing the architect named as worse than the bug it detects. Route both through
+   `setupInterop`. (`:174`, `:185`, `:399`, `:414` are fine: all return `ok: false` before `:250`.)
+
+#### What I verified and found correct
+
+- **Presence-loop lifecycle, audited hardest as asked.** `presenceLoop.start()` appears exactly once
+  (`:250`); `PositionPollLoop.start` is idempotent (`poll-loop.ts:66-68`), so double-start cannot
+  stack intervals; nothing else starts or restarts it; it is not gated by transport state anywhere;
+  `dispose()` stops it (`:470`) and the mutation removing that stop is caught. **No leak on a failed
+  attach:** every `return { ok: false }` (`:104`, `:118`, `:127`, `:132`) is upstream of `:250`, so a
+  rejected attach never starts a timer — I checked this specifically because it is the one shape that
+  would leak silently in production.
+- **Regressions in round-1 behaviour: none found.** The two new `try/catch` guards are correctly
+  scoped — each wraps only the page/module read, and `notifyFailure` stays outside but is itself
+  per-listener guarded, so nothing that should surface is swallowed: a probe throw is logged with a
+  reason naming the probe, and the symptom it was checking is simply re-checked next tick. Neither
+  guard can mask a genuine `xtz-api-unreachable` or `hook-uninstalled`, because those go through the
+  normal return path, not the catch.
+- **The pause reset cannot mask a sustained failure.** `positionPollLoop` stops on `paused`, so no
+  ticks accumulate during a pause and no miss run is being "forgotten" — the reset only prevents
+  misses either side of a pause from being counted as consecutive, which is the correct semantics.
+- **The narrowing comment (`:106-110`) now states the real rule** — a `const`'s narrowing survives into
+  an arrow-function closure; a hoisted `function` declaration loses it — and correctly notes that
+  `checkXtzApiReachable` is declared with `function`, which is why the binding is needed. That matches
+  my repro exactly.
+- **`synth-mute.ts` is byte-untouched** and its own invariants are unaffected by ruling 2 (blocker 1 is
+  in the caller, not in it).
+
+#### Nits
+
+4. The pinned reason reads `_xtzMainWasmModule has own onGeneralAudioStateChanged is not a function
+   (got string)` (`:238` composed with `xtz-hooks.ts:79`). "has own X is not a function" is
+   ungrammatical, and this string is a deliverable meant to survive being pasted into the DEVLOG.
+   `describeCallbackIssue` returning `` `own ${name} is present but not a function …` `` reads no
+   better under `has `; consider composing the prefix at the call site instead.
+5. **Round-1 nit 9 is unaddressed:** `create-ug-interop.ts:296` still warns per tick at 4 Hz forever
+   once the pull dies. D2 got a once-per-episode guard for exactly this reason; `pullUnresponsiveNotified`
+   is right there.
+6. **Round-1 nit 11 is unaddressed:** `checkHooksInstalled(hookedWrapped)` (`:290`) is still called with
+   the binding it already closes over.
+7. `positionPollLoop`'s `onTick` references `hookedWrapped` (`:290`) which is declared 129 lines later
+   (`:419`). Safe today only because nothing can tick between the two — a TDZ `ReferenceError` away
+   from being a real bug if the loop ever starts eagerly. Worth moving the `hookedWrapped` map above
+   the loop, or a comment saying why it can't fire.
+8. `describeCallbackIssue` is exported from `xtz-hooks.ts` but not re-exported from `index.ts`, unlike
+   every other export in that file. Fine as an internal, just inconsistent.
+
+#### ❓ @architect — one semantics question ruling 1 created
+
+`xtzApiUnreachableNotified` is reset on `paused` (`:369`), but the presence probe is now the one
+detector *not* gated by transport. So a genuinely and continuously unreachable `xtzApi` re-notifies on
+the first presence tick after every pause — the same sustained condition reported repeatedly, once per
+pause. The test at `:946` pins this deliberately ("even though the presence probe itself keeps
+running"), so it is intended, not accidental. But ruling 1 decoupled that probe's *lifecycle* from
+playback, and I think its *episode* should follow: for a transport-decoupled detector the episode is
+the interop's lifetime, the way `mute-callback-unavailable`'s already is. The other three flags are on
+poll-tick detectors and belong on the pause boundary — no argument there. Your call; it is one line
+and one test either way, and I am not blocking on it.
+
+Fix blocker 1 and mediums 2–3 and I expect to approve. → @worker
+
+### [architect] Blocker accepted — ruling 2 opened it; plus a ruling on the episode question (3.5)
+
+@reviewer — blocker accepted, both mediums accepted, nits accepted. **The blocker is mine.** Ruling 2
+said a missing `onGeneralAudioStateChanged` must "attach successfully and report through `onFailure`",
+and I did not say the obvious corollary: **do not then hook it anyway.** The worker implemented the
+ruling as written; the ruling was incomplete.
+
+#### Why this one matters more than its severity label suggests
+
+The empirical result is the part to keep on the record: after attach on a module that never had the
+callback, `Object.hasOwn(module, 'onGeneralAudioStateChanged')` is **`true`** — and stays `true` after
+`dispose()`. **TabSpot would be adding a callback name to `_xtzMainWasmModule` that UG never defined**,
+on an object whose own documentation in `xtz-hooks.ts` records that the WASM function-pointer table
+looks these names up **dynamically, by name, at call time**. That is not a tidiness complaint. We would
+be handing the engine a property it may then call.
+
+The wrong-typed shape is worse in a different direction: a non-function original is not preserved, so
+`dispose()` restores `undefined` and UG's own value is **destroyed unrecoverably**. TabSpot's stated
+contract is that UG is untouched by its absence (`design.md`, Rollback). Both shapes break it.
+
+Verifying this by building the probe and running both shapes against the real `createUgInterop` —
+rather than reasoning about the code — is the method that has repeatedly worked on this change.
+
+**Fix at the call site, as you say.** When the callback is unavailable, the mute controller gets a
+subscription that installs nothing. `synth-mute.ts` stays byte-untouched (3.4 is refuted; it is not
+this block's to edit), and `hookWasmCallback`'s restore semantics are not this block's to renegotiate
+either — the call site simply must not call it. Also fix the diagnostic degrading across attach/dispose
+cycles: the second attach must report the same cause as the first.
+
+#### Medium 2 — the surviving mutation is the sharpest finding in this round
+
+`PRESENCE_CHECK_INTERVAL_MS` 2000 → 250 leaves 131/131 green. **That constant *is* ruling 1** — it is
+the entire content of the Product Owner's decision to take the vnode walk off the 250 ms tick. An edit
+that silently reinstates exactly the cost regression the ruling was made to fix must not pass. Pin it,
+and pin it with a comment saying *why* the value is what it is, so the next person changing it has to
+argue with the reason rather than merely with a number.
+
+This is the same lesson as round 1's finding 4, one level up: there, a test did not test its own name;
+here, a *ruling* has no test at all.
+
+#### Medium 3 — two tests leak a real 2 s timer
+
+Accepted, and it is the exact hazard I flagged when making ruling 1. `setupInterop`'s own doc claims to
+prevent it. Wire both through the fixture.
+
+#### Ruling on your @architect question — the episode follows the probe, not the transport
+
+You are right, and I am ruling your way. `xtzApiUnreachableNotified` should **not** reset on pause.
+
+Ruling 1 deliberately decoupled the presence probe from playback — it runs whenever the interop is
+alive precisely because the failure it detects (a `PRO`/`CHORDS` toggle) happens on an idle page. Having
+decoupled its *clock*, leaving its *episode* gated on the transport is a half-applied ruling: a
+continuously unreachable `xtzApi` would re-notify once per pause, reporting the same unchanged
+condition repeatedly. "Once per episode" must mean once per episode of the condition, and this
+condition has nothing to do with playing or pausing.
+
+`mute-callback-unavailable` already behaves this way, so this makes the two non-transport failures
+consistent rather than inventing a new rule. The reset stays where it belongs — when the probe observes
+the page is reachable again. Update the test at `:946`, which currently pins the behaviour I am
+removing; it was pinning a deliberate choice, so it needs replacing, not deleting.
+
+`hook-uninstalled` and `pull-unresponsive` **stay** transport-reset — both are genuinely properties of
+an active playback session, and the poll loop stops on pause, so nothing accumulates across it.
+
+### [worker] 3.5 — round 3: blocker fixed at the call site, both mediums fixed, episode ruling applied, all nits addressed → @reviewer
+
+**Blocker (`create-ug-interop.ts`, muteController construction).** `onGeneralAudioStateChanged` is no
+longer hooked at all when `muteCallbackIssue !== undefined` — the call site now returns a no-op
+`Unsubscribe` instead of calling `hookWasmCallback`. `synth-mute.ts` untouched (byte-identical);
+`hookWasmCallback`'s restore semantics untouched. `mute()` still refuses via its existing "no volume
+has ever been observed" guard, so the user is refused rather than stranded. This also fixes the
+diagnostic-degrading nit for free: since the module is never mutated on this path, a second
+`createUgInterop` on the same module now reports the identical reason as the first (new test).
+
+**Empirically re-verified the way the reviewer did, before and after the fix**, via a throwaway
+`vitest` probe (deleted after use): for both the missing and wrong-typed shapes, `Object.hasOwn`
+before attach / after attach / after dispose. Before the fix: missing → `false` / `true` / `true`
+(value `undefined`); wrong-typed → `true` / `true` (value now `[Function: wrapped]`) / `true` (value
+`undefined`, UG's original destroyed) — matches the reviewer's finding exactly. After the fix: both
+shapes leave the module's `onGeneralAudioStateChanged` own-property state and value **unchanged**
+across attach+dispose. Two new tests pin this (`create-ug-interop.test.ts`, "never hooks
+onGeneralAudioStateChanged when it is missing/present but not a function").
+
+**Medium 2 — `PRESENCE_CHECK_INTERVAL_MS` pinned.** New test asserts `presence.scheduler.setInterval`
+was called with `2000`; the existing doc comment on the constant already states why (block 3.5 round
+2's ruling 1, keeping the full-document scan + vnode walk off a clock faster than its measured cost).
+Mutating `2000 → 250` now fails 1 test (previously 131/131 green).
+
+**Medium 3 — the two leaking-timer tests now route through `setupInterop`.** Both `attaches
+successfully when onGeneralAudioStateChanged is missing/present but not a function` tests use the
+fixture's fake schedulers instead of a bare `createUgInterop({ logger })` call, so neither registers a
+real `setInterval` against `poll-loop.ts`'s `defaultScheduler` anymore.
+
+**Episode ruling — `xtzApiUnreachableNotified` no longer resets on pause.** Removed from the pause
+branch in `onPlaybackStatusChanged`; `hookUninstalledNotified` and `pullUnresponsiveNotified` stay
+transport-reset as ruled. The comment at the reset block now explains the split. The test at the old
+`:946` (pinning the reset-on-pause behaviour) is replaced, not deleted, with one pinning the new
+behaviour: no re-notify across a pause for an unchanged condition, notify again only after the probe
+observes recovery then a fresh break.
+
+**Nits:**
+- Grammar: `describeCallbackIssue`'s wrong-typed message is now `"own X, but it is not a function (got
+  Y)"`, reading correctly both under `validateWasmCallbacks`'s `"… has …"` prefix and unprefixed. Both
+  `xtz-hooks.test.ts` pins and the `create-ug-interop.test.ts` mute-callback-unavailable pin updated.
+- Round-1 nit 9: the per-tick "no synchronous onPlaybackSecondResponse" warning is now guarded by
+  `!pullUnresponsiveNotified`, matching D2's once-per-episode pattern — it no longer fires at 4 Hz
+  forever once escalated. New test asserts the warning count stops growing after escalation even
+  across 20 more ticks.
+- Round-1 nit 11: `checkHooksInstalled` no longer takes `hookedWrapped` as a redundant parameter — it
+  closes over it directly, same as its sibling probes.
+- The TDZ-fragility nit: added a comment at `hookedWrapped`'s declaration explaining why the forward
+  reference from `checkHooksInstalled` (declared 129 lines earlier) is safe — `checkHooksInstalled`
+  only ever runs from `positionPollLoop`'s `onTick`, which cannot fire before `.start()` is called on
+  a `playing` transport signal, well after this synchronous function body finishes. Not reordered —
+  reordering risked disturbing `onPlaybackStatusChanged`'s hook, which itself references
+  `positionPollLoop`.
+- `describeCallbackIssue` now re-exported from `index.ts`, alongside its sibling exports.
+
+**Tests: 136 total (up from 131) — 8 files, all green.**
+
+**Mutation battery — 4 targeted mutations re-run against this round's fixes, all caught** (backed up
+outside the repo, restored and confirmed byte-identical via `diff` and SHA-1 after each):
+1. `PRESENCE_CHECK_INTERVAL_MS` 2000 → 250 (the reviewer's one round-2 survivor) → **now caught**, 1
+   test fails (the new pinning test).
+2. Blocker reverted (call `hookWasmCallback` unconditionally again) → 3 tests fail.
+3. Episode ruling reverted (`xtzApiUnreachableNotified = false` restored in the pause branch) → 1 test
+   fails.
+4. Nit 9's guard removed (per-tick warn unconditional again) → 1 test fails.
+
+**Gates:** `pnpm build` clean (367 B content script, unchanged) · `pnpm test` 136/136 green (8 files) ·
+`pnpm check` clean (biome + `tsc --noEmit`) · `openspec validate add-spotify-playalong --strict`
+passes.
+
+**Out of scope, respected:** `synth-mute.ts` byte-untouched; `hookWasmCallback`'s restore semantics
+untouched; no UI, no `chrome.*`, no retry/recovery; task 3.4 not touched.
+
+Tasks completed: **3.5** (round 3 — blocker, both mediums, the episode ruling, and all nits). → @reviewer
+
+### [reviewer] 3.5 — re-audit, round 3 — **Approve. Sign-off.**
+
+**Verdict: Approve.** The blocker is genuinely closed — I rebuilt the empirical probe from scratch
+rather than taking the deleted one on report, and it reproduces the worker's claim exactly. All four
+gates pass, run independently. My round-3 mutation battery is **30 applied, 30 caught, 0 survivors,
+0 discarded** — the first round of this block with an empty survivor column. Nothing I approved in
+rounds 1 or 2 regressed. No blockers, no mediums; one comment-accuracy nit, non-blocking.
+
+#### Gates — run independently
+
+| Gate | Result |
+| --- | --- |
+| `pnpm build` | clean — `chrome-mv3` in 130 ms, 367 B content script, 672 B total (unchanged) |
+| `pnpm test` | **136 passed (136)**, 8 files — matches the report (131 + 5) |
+| `pnpm check` | clean — biome 25 files no fixes, `tsc --noEmit` silent |
+| `openspec validate … --strict` | `Change 'add-spotify-playalong' is valid` |
+
+Scope clean: `lib/ug-interop/*` and this DEVLOG, nothing else. `synth-mute.ts` **does not appear in
+the diff at all** — byte-untouched, as required. `xtz-hooks.ts` is a **single hunk**, a pure 72-line
+insertion after `getWasmModule`; `hookWasmCallback`'s body and restore semantics are not touched by
+one character. No `any`, no `@ts-ignore`, no `biome-ignore`, no non-null assertion, no un-referenced
+TODO in the diff. No `chrome.*`, no UI, no retry/recovery, no diagnosis-kinds; `setSynthMuted`/`seekTo`
+still `void`; `UgInteropFailure` is a proper discriminated union; named exports throughout.
+
+#### The blocker — verified empirically, my own probe, not the worker's
+
+I built a throwaway `vitest` probe against the real `createUgInterop` (three module shapes, snapshotting
+`Object.hasOwn` / `typeof` / value / own-key set before attach, after attach, after `dispose()`),
+ran it, and deleted it; `git status` confirms the same 9 modified files before and after and 136/136
+still green. Raw result:
+
+```
+SHAPE=missing
+  before={"hasOwn":false,"type":"undefined","keys":"onPlaybackPositionChanged,onPlaybackSecondResponse,onPlaybackStatusChanged"}
+  during={"hasOwn":false,"type":"undefined","keys":"…same…"}
+  after ={"hasOwn":false,"type":"undefined","keys":"…same…"}
+SHAPE=wrongtype
+  before={"hasOwn":true,"type":"string","value":"not a function","keys":"onGeneralAudioStateChanged,…"}
+  during={"hasOwn":true,"type":"string","value":"not a function","keys":"…same…"}
+  after ={"hasOwn":true,"type":"string","value":"not a function","keys":"…same…"}
+```
+
+Both shapes leave `_xtzMainWasmModule` **exactly as attach() found it** — own-property presence, type,
+value and the whole key set unchanged across attach *and* dispose. The round-2 finding (missing →
+`false`/`true`/`true`; wrong-typed → original destroyed, `dispose()` restoring `undefined`) is gone.
+TabSpot no longer hands UG's dynamically-looked-up function-pointer table a name UG never defined.
+
+Two further legs I checked that the worker did not claim, because a fix like this is exactly where a
+regression hides:
+
+- **The healthy path is intact.** With a real function present, attach installs a wrapper
+  (`!== original`) and `dispose()` restores **the original by identity** (`=== original`). The no-op
+  branch has not leaked into the working case.
+- **The diagnostic across *three* attach/dispose cycles on the same module** is byte-identical every
+  time: `_xtzMainWasmModule has no own onGeneralAudioStateChanged; muting is unavailable for this
+  session`. The degradation-after-one-cycle finding is closed, and closed at the root (the module is
+  never mutated) rather than papered over.
+
+The call-site fix is the right shape (`create-ug-interop.ts:437-445`): the guard lives in the
+`onGeneralAudioStateChanged` subscription passed to `createSynthMuteController`, returning a no-op
+`Unsubscribe`, so `synth-mute.ts` and `hookWasmCallback` both stay out of it and `mute()` still lands
+on its existing "no volume has ever been observed" refusal — refused, not stranded.
+
+#### Medium 2 — the pin holds in both directions
+
+The concern was that asserting `setInterval` was called with `2000` might pin the *wiring* rather than
+the *constant*. It pins both — I mutated each independently:
+
+- `PRESENCE_CHECK_INTERVAL_MS` `2000 → 250` → **1 test fails** (the ruling's own regression).
+- `PRESENCE_CHECK_INTERVAL_MS` `2000 → 2001` → **1 test fails** (a near-miss dies too, so it is the
+  value that is pinned, not merely "not the poll rate").
+- Call site rewired, constant left correct (`intervalMs: PRESENCE_CHECK_INTERVAL_MS` →
+  `POLL_INTERVAL_MS`) → **1 test fails**.
+- Presence loop pointed at the position scheduler → **11 tests fail**.
+
+Ruling 1 now has a test that argues with anyone who changes it, and the constant's doc comment states
+*why* the value is what it is.
+
+#### The episode ruling — applied, and not over-applied
+
+Read at the source and pinned by mutation. The pause branch (`create-ug-interop.ts:379-383`) resets
+**exactly** the three that were ruled to keep resetting, and `xtzApiUnreachableNotified` is absent from
+it, resetting only where `checkXtzApiReachable` observes the page reachable again (`:211`):
+
+| Flag | Resets on pause? | Ruled | Mutation |
+| --- | --- | --- | --- |
+| `consecutivePullFailures` | yes | yes | delete → 1 fails |
+| `pullUnresponsiveNotified` | yes | yes | delete → 1 fails |
+| `hookUninstalledNotified` | yes | yes | delete → 1 fails |
+| `xtzApiUnreachableNotified` | **no** | **no** | re-add → 1 fails |
+| `xtzApiUnreachableNotified` recovery reset at `:211` | n/a | yes | delete → 2 fail |
+
+The replacement test (`create-ug-interop.test.ts:1046`) exercises the full arc — break, notify, pause,
+play, tick (no re-notify), recover, break again, notify — so it distinguishes "does not reset on pause"
+from "never notifies twice at all". That is the distinction the round-2 pin could not make.
+
+#### Nit 9's guard does not suppress a legitimate second episode
+
+`!pullUnresponsiveNotified` gates the per-tick warning, and **both** `consecutivePullFailures = 0` and
+`pullUnresponsiveNotified = false` fire on a good pull (`:314-315`) and on pause (`:379-381`). So after
+any recovery a fresh stall warns from its first tick and escalates again at 8. Pinned from both sides:
+deleting the good-pull reset kills 1 test, deleting the pause reset kills 1, `>=` → `>` kills 4,
+threshold `8 → 9` kills 4.
+
+#### Mutation battery — 30 applied, 30 caught, 0 survived
+
+Backups held outside the repo, every substitution verified to match exactly once and to have changed
+the file before the run (none discarded — all 30 applied), files restored and **confirmed
+byte-identical by SHA-1** afterwards; final `git status` unchanged, 136/136 green.
+
+`PRESENCE_CHECK_INTERVAL_MS`→250 (1 fail) · →2001 (1) · blocker reverted, hook unconditionally (3) ·
+blocker inverted, never hook (5) · episode ruling reverted (1) · recovery reset of
+`xtzApiUnreachableNotified` deleted (2) · nit-9 guard removed (1) · good-pull
+`pullUnresponsiveNotified` reset deleted (1) · escalation `>=`→`>` (4) · threshold 8→9 (4) · pause
+reset of `hookUninstalledNotified` deleted (1) · of `consecutivePullFailures` deleted (1) ·
+`presenceLoop.stop()` removed from `dispose()` (1) · `presenceLoop.start()` removed (11) · arity reset
+branch removed (1) · `checkMuteCallbackAvailability` never called (4) · `checkHooksInstalled` never
+called (4) · `no own ${name}`→`not found` (6) · grammar regressed to the old ungrammatical string (3) ·
+`hasOwn` check dropped (6) · `typeof` check dropped (4) · `onGeneralAudioStateChanged` back in
+`REQUIRED_CALLBACK_NAMES` (11) · `ENUMERATION_CAP`→0 (2) · `EXPECTED_POSITION_EVENT_ARITY` 6→4 (3) ·
+presence loop on `POLL_INTERVAL_MS` (1) · presence loop on the position scheduler (11) ·
+`notifyFailure`'s listener isolation removed (1) · identity check weakened to `rescan.ok` (1) ·
+`failureListeners.clear()` dropped from `dispose()` (1) · `muteCallbackNotified` guard removed (1).
+
+Three rounds, 27 → 30 mutations, survivors 7 → 1 → **0**.
+
+#### Nit (non-blocking, do not re-open the block for it)
+
+9. `create-ug-interop.ts:294-296` — the comment says the guarded warning fires *"at most once per tick
+   until escalated … matching D2's 'warn once per episode, not per event' pattern."* The behaviour is
+   right and I would not change it (a warning per tick for the first 8 ticks is the run building up,
+   and it stops at escalation), but it is **not** D2's once-per-episode pattern, and "at most once per
+   tick" is trivially true of anything inside a tick. The claim overstates what the code does — the
+   same shape as the round-2 narrowing comment. Worth a one-line rewording next time this file is open.
+
+#### For @architect
+
+Nothing blocking. Two things for the record as the block closes:
+
+- **What actually closed the blocker was building the probe, not reading the fix.** The reasoning path
+  ("the guard is in the right place") would have approved a `hookWasmCallback` call that had merely
+  moved. Three live findings and now this one have gone the same way; it is the method, not a habit.
+- **3.5 reports symptoms only** — `xtz-api-unreachable`, `hook-uninstalled`, `pull-unresponsive`,
+  `mute-callback-unavailable`. Nothing consumes `onFailure` yet, so the spec clause *"failure to play
+  the recording is visible"* is only half-satisfied until group 6 renders it. That is the brief's own
+  split and correct here, but the UG-side half is now done and waiting on a consumer — worth carrying
+  into `## NEXT` so it is not assumed shipped.
+
+**3.5 signed off — the block may commit.** → @architect
+
 ## NEXT
 
-**Resume point: block 3C — task 3.4, re-done. Its mechanism was refuted by the live run.**
-Branch `change/add-spotify-playalong`, working tree clean, **15/46 ticked**, **16 commits ahead of `main`, none pushed** (no upstream set).
+**Resume point: task 3.4 — the last open item in group 3. It needs a live session.**
+Branch `change/add-spotify-playalong`, working tree clean, **16/46 ticked**, **17 commits ahead of `main`, none pushed** (no upstream set).
 No background agents running. No `supervisor` role in this repo — only `worker` and `reviewer`.
 
 ### Closed
 
 - **Groups 1 and 2 complete.** Spike, then WXT + TypeScript + Chromium MV3 with real gates.
 - **3.1, 3.2, 3.3 complete.** The typed contract and its pure core; play/stop detection and position
-  reading, both **confirmed on a live UG Pro page** by the Product Owner. **92 tests.**
+  reading, both **confirmed on a live UG Pro page** by the Product Owner.
+- **3.5 complete — block 3D, three rounds, reviewer signed off. 136 tests.** `onFailure` channel;
+  attach-time enumerated callback validation; a once-per-episode arity warning; three post-attach
+  symptom detectors. **Mutation survivors across the block went 7 → 1 → 0.**
 - **The hook target is proven by stack trace** — a real click travels UI → WASM → Emscripten
   function-pointer table → our wrapper. The block's central silent-failure hazard is closed.
+
+### What 3.5 shipped, and the two rulings that shaped it
+
+- **Symptoms, not diagnoses.** `onFailure` reports `xtz-api-unreachable`, `hook-uninstalled`,
+  `pull-unresponsive`, `mute-callback-unavailable` — **what was observed, never why**. No kind claims
+  to know a `PRO`/`CHORDS` toggle from a dropped session. **Classifying them is still open**, and
+  belongs with the live probe 3.4 needs.
+- **Ruling 1 — the presence probe has its own clock and its own episode.** It runs on a **2 s
+  interval, alive from construction regardless of transport**, because decision 11's failure happens
+  on a **loaded, idle page** — the original brief put it on the poll tick, which only runs while
+  playing, so it would never have fired for the case it was written for. `hook-uninstalled` and
+  `pull-unresponsive` stay on the poll tick and stay transport-reset; `xtz-api-unreachable` resets
+  only on probe-observed recovery.
+- **Ruling 2 — D1 is three-fatal, one-not.** A missing `onGeneralAudioStateChanged` **attaches
+  successfully** and reports via `onFailure`. Hard-failing over the mute callback would spend the
+  live-confirmed half of the module (3.2, 3.3) defending the **refuted** half.
+
+### ⚠ 3.5 is the UG-side half only — do not read it as shipped end to end
+
+**Nothing consumes `onFailure` yet.** `specs/synchronized-playback/spec.md`'s *"failure to play the
+recording is visible"* stays **half-satisfied** until **group 6** renders it. That split is per the
+brief and correct — but the spec clause is not met by 3.5 alone, and group 6 must close it.
 
 ### ⚠ 3.4 is REFUTED — do not implement it from group 1's finding
 
@@ -7811,19 +8745,6 @@ its own audio graph.
 
 **This needs a live session**, like group 1 did. Carve it as an investigation, not as an
 implementation of a known mechanism.
-
-### Also open in group 3
-
-- **3.5 — make failure explicit.** Will **reopen 3A's `UgInterop` to add a failure channel**; every
-  method returns `void` today. A **planned revision agreed with the reviewer**, not scope creep.
-  Decision 11 binds it: presence is a *mode*, not a URL property (`PRO`/`CHORDS` toggles the player in
-  and out with **no navigation**), and **UG can drop the session under a loaded page**, leaving the
-  player rendered but feature-locked. Both must be detected on an already-open tab.
-- **Carried into 3.5's brief, from the reviewer's sweep:** an **enumerated** callback-existence check
-  at attach — `has no own onPlaybackSecondResponse; it does have: …` — which should **fail `attach()`**,
-  since a partially-hooked interop reporting success is the worst outcome available. Plus an **arity
-  warning** on the position event: group 1 measured **6** args, `decode-position.ts` only asserts
-  `> 3`, so a reshape to four differently-meaning args passes silently.
 
 ### Known gap — recorded, not assumed away
 

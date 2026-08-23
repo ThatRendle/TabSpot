@@ -42,6 +42,78 @@ export function getWasmModule(xtzApi: object): GetWasmModuleResult {
 }
 
 /**
+ * The three callbacks D1 hard-fails `attach()` over. `onGeneralAudioStateChanged` is deliberately
+ * excluded (block 3.5, round 2 — Product Owner ruling): it feeds only `synth-mute.ts`'s muting, whose
+ * mechanism (3.4) is currently refuted and being re-derived, so hard-failing the whole interop —
+ * losing the two *confirmed*-live callbacks below with it — over a rename of the unconfirmed one is
+ * spending the wrong half of the module's confidence. A missing or non-function
+ * `onGeneralAudioStateChanged` is reported separately, non-fatally, through `onFailure` — see
+ * `describeCallbackIssue`'s use in `create-ug-interop.ts`.
+ */
+const REQUIRED_CALLBACK_NAMES: readonly XtzCallbackName[] = [
+  'onPlaybackStatusChanged',
+  'onPlaybackPositionChanged',
+  'onPlaybackSecondResponse',
+];
+
+/** Caps the "it does have: …" enumeration so a live module's ~30 members stay pasteable in the DEVLOG. */
+const ENUMERATION_CAP = 40;
+
+export type ValidateWasmCallbacksResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Names what's wrong with one named callback on `module` — missing entirely, or present but not a
+ * function — or `undefined` when it's fine. Exported so `create-ug-interop.ts` can run the same check
+ * non-fatally for `onGeneralAudioStateChanged`, which `validateWasmCallbacks` below no longer covers.
+ */
+export function describeCallbackIssue(
+  module: WasmModule,
+  name: XtzCallbackName,
+): string | undefined {
+  if (!hasOwn(module, name)) {
+    return `no own ${name}`;
+  }
+  if (typeof module[name] !== 'function') {
+    // "has own X is not a function" reads ungrammatically once composed at the call site with "…
+    // has …" (nit, block 3.5 round 2 re-audit) — "own X, but it is not a function" reads correctly
+    // under both `has` (validateWasmCallbacks) and unprefixed (describeCallbackIssue's own callers).
+    return `own ${name}, but it is not a function (got ${typeof module[name]})`;
+  }
+  return undefined;
+}
+
+/**
+ * Checks each of `REQUIRED_CALLBACK_NAMES` actually exists as a function on `_xtzMainWasmModule`,
+ * **before** any hooking happens — `hookWasmCallback` treats a missing property as "nothing to
+ * forward to" and installs anyway, so an un-validated hook that silently never fires is the worst
+ * outcome available (block 3.5, D1). A UG rename of any of these three must fail `createUgInterop`
+ * loudly, with a reason enumerating both what's missing and what the module actually carries instead.
+ */
+export function validateWasmCallbacks(
+  module: WasmModule,
+): ValidateWasmCallbacksResult {
+  const issues = REQUIRED_CALLBACK_NAMES.map((name) =>
+    describeCallbackIssue(module, name),
+  ).filter((issue): issue is string => issue !== undefined);
+
+  if (issues.length === 0) {
+    return { ok: true };
+  }
+
+  const present = Object.keys(module).slice(0, ENUMERATION_CAP);
+  const presentSuffix =
+    present.length > 0
+      ? `; it does have: ${present.join(', ')}`
+      : '; it has no own members at all';
+  return {
+    ok: false,
+    reason: `_xtzMainWasmModule has ${issues.join('; ')}${presentSuffix}`,
+  };
+}
+
+/**
  * Wraps `module[name]` so `onCall` fires with the raw arguments, then forwards to whatever the
  * property held before — a plain function (UG's own callback) or nothing at all. Returns an
  * `Unsubscribe` that restores the property, but only if nothing else re-hooked it since — restoring

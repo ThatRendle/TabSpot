@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { decodePlaybackPositionEvent } from './decode-position.ts';
+import {
+  decodePlaybackPositionEvent,
+  describePositionEventArityMismatch,
+  EXPECTED_POSITION_EVENT_ARITY,
+} from './decode-position.ts';
 
 // Verbatim from DEVLOG.md, group 3 opening brief — 119 live events decoded, arg 0 = elapsed
 // seconds, arg 3 = measure index.
@@ -91,5 +95,25 @@ describe('decodePlaybackPositionEvent', () => {
     expect(
       decodePlaybackPositionEvent([1, 0, 0, Number.POSITIVE_INFINITY, 0, 0]).ok,
     ).toBe(false);
+  });
+});
+
+describe('describePositionEventArityMismatch', () => {
+  it('reports no mismatch at the measured arity of 6', () => {
+    expect(
+      describePositionEventArityMismatch(EXPECTED_POSITION_EVENT_ARITY),
+    ).toBeUndefined();
+  });
+
+  it('names expected vs observed when the arity is not 6 — a reshape to 4 args must not pass silently', () => {
+    const description = describePositionEventArityMismatch(4);
+
+    expect(description).toBeDefined();
+    expect(description).toContain('expected 6');
+    expect(description).toContain('observed 4');
+  });
+
+  it('flags an arity larger than 6 too, not only a shrink', () => {
+    expect(describePositionEventArityMismatch(8)).toBeDefined();
   });
 });

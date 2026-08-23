@@ -38,7 +38,7 @@ is localised and diagnosable (`design.md`, Risks).
 - [x] 3.2 Implement play/stop detection using the mechanism found in 1.2
 - [x] 3.3 Implement position reading using the mechanism found in 1.3
 - [ ] 3.4 Implement synth muting using the mechanism found in 1.4
-- [ ] 3.5 Make failure explicit — when UG's shape is not what the module expects, surface it rather
+- [x] 3.5 Make failure explicit — when UG's shape is not what the module expects, surface it rather
       than failing silently mid-practice
 
 ## 4. Spotify control module

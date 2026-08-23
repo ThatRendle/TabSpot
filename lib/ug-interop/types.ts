@@ -54,6 +54,28 @@ export type PlaybackPositionUpdate =
 export type Unsubscribe = () => void;
 
 /**
+ * A post-attach symptom this module actually observed on the live page — never a diagnosis of *why*
+ * (design.md, block 3.5 brief: classification is a later live investigation, bundled with 3.4's; this
+ * union may only grow kinds something in this repo has measured). `reason` names the failing
+ * condition and what was seen instead, the same way `CreateUgInteropResult`'s `reason` does.
+ *
+ * - `'xtz-api-unreachable'` — a fresh scan (`find-xtz-api.ts`'s own method, not a cached shape) no
+ *   longer reaches the same `xtzApi` object this interop attached to.
+ * - `'hook-uninstalled'` — `_xtzMainWasmModule[name]` is no longer the wrapper `attach()` installed.
+ * - `'pull-unresponsive'` — `requestPlaybackSecond()` produced no synchronous
+ *   `onPlaybackSecondResponse` for several consecutive polls in a row.
+ * - `'mute-callback-unavailable'` — `_xtzMainWasmModule.onGeneralAudioStateChanged` was missing or not
+ *   a function at attach time. Reported, not attach-fatal (block 3.5, round 2 — Product Owner ruling):
+ *   TabSpot loses muting for this session, not the whole play-along, and 3.4's mechanism this callback
+ *   feeds is currently refuted.
+ */
+export type UgInteropFailure =
+  | { readonly kind: 'xtz-api-unreachable'; readonly reason: string }
+  | { readonly kind: 'hook-uninstalled'; readonly reason: string }
+  | { readonly kind: 'pull-unresponsive'; readonly reason: string }
+  | { readonly kind: 'mute-callback-unavailable'; readonly reason: string };
+
+/**
  * The public surface block 3B implements against the live page. 3A defines this shape and the pure
  * logic it implies (decoding, discontinuity detection, poll lifecycle); 3B supplies the UG-facing
  * bodies. No caller may assume a `UgInterop` does anything until explicitly constructed and started —
@@ -68,6 +90,13 @@ export interface UgInterop {
   onPositionUpdate(
     listener: (update: PlaybackPositionUpdate) => void,
   ): Unsubscribe;
+  /**
+   * Subscribes to post-attach failure symptoms — reachability or hook loss detected while running,
+   * so a caller can surface it rather than the tab silently going stale mid-practice (block 3.5;
+   * rendering it to the user is group 6's work). Never fires for an `attach()`-time failure — that is
+   * reported through `CreateUgInteropResult`, before a `UgInterop` exists to subscribe to.
+   */
+  onFailure(listener: (failure: UgInteropFailure) => void): Unsubscribe;
   /** Mutes/unmutes UG's synth engine (`setGeneralVolume`) without otherwise touching the page. */
   setSynthMuted(muted: boolean): void;
   /** Seeks UG's transport to the given elapsed second (`xtzApi.setPlayPositionByTime`). */

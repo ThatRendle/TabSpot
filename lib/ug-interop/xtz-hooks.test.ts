@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Logger } from './logger.ts';
 import {
+  describeCallbackIssue,
   getWasmModule,
   hookWasmCallback,
+  validateWasmCallbacks,
   type WasmModule,
 } from './xtz-hooks.ts';
 
@@ -33,6 +35,116 @@ describe('getWasmModule', () => {
     const result = getWasmModule({ _xtzMainWasmModule: module });
 
     expect(result).toEqual({ ok: true, module });
+  });
+});
+
+describe('validateWasmCallbacks', () => {
+  function fullModule(): WasmModule {
+    return {
+      onPlaybackStatusChanged: () => {},
+      onPlaybackPositionChanged: () => {},
+      onPlaybackSecondResponse: () => {},
+      onGeneralAudioStateChanged: () => {},
+    };
+  }
+
+  it('passes when the three fatal callbacks are own functions, even without onGeneralAudioStateChanged', () => {
+    const module = fullModule();
+    delete (module as Record<string, unknown>).onGeneralAudioStateChanged;
+
+    expect(validateWasmCallbacks(module)).toEqual({ ok: true });
+  });
+
+  it('fails, naming the missing callback, when exactly one fatal callback is absent', () => {
+    const module = fullModule();
+    delete (module as Record<string, unknown>).onPlaybackSecondResponse;
+
+    const result = validateWasmCallbacks(module);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error('expected failure');
+    expect(result.reason).toContain('no own onPlaybackSecondResponse');
+    expect(result.reason).not.toContain('onPlaybackStatusChanged is not');
+  });
+
+  it('names every missing fatal callback, not just the first, when several are absent', () => {
+    const result = validateWasmCallbacks({
+      onPlaybackStatusChanged: () => {},
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error('expected failure');
+    expect(result.reason).toContain('no own onPlaybackPositionChanged');
+    expect(result.reason).toContain('no own onPlaybackSecondResponse');
+    expect(result.reason).not.toContain('onGeneralAudioStateChanged');
+  });
+
+  it('never fails attach over onGeneralAudioStateChanged alone — it is not in the fatal set (block 3.5, round 2)', () => {
+    const module = fullModule();
+    (module as Record<string, unknown>).onGeneralAudioStateChanged =
+      'not a function';
+
+    expect(validateWasmCallbacks(module)).toEqual({ ok: true });
+  });
+
+  it('enumerates what the module actually carries, so a rename is diagnosable', () => {
+    const module = fullModule();
+    delete (module as Record<string, unknown>).onPlaybackSecondResponse;
+
+    const result = validateWasmCallbacks(module);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error('expected failure');
+    expect(result.reason).toContain('it does have:');
+    expect(result.reason).toContain('onPlaybackStatusChanged');
+    expect(result.reason).toContain('onPlaybackPositionChanged');
+    expect(result.reason).toContain('onGeneralAudioStateChanged');
+  });
+
+  it('fails a present-but-not-a-function member, distinctly from a missing one', () => {
+    const module = fullModule();
+    (module as Record<string, unknown>).onPlaybackSecondResponse =
+      'not a function';
+
+    const result = validateWasmCallbacks(module);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error('expected failure');
+    expect(result.reason).toContain(
+      'own onPlaybackSecondResponse, but it is not a function (got string)',
+    );
+  });
+
+  it('says so when the module has no own members at all', () => {
+    const result = validateWasmCallbacks({});
+
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error('expected failure');
+    expect(result.reason).toContain('it has no own members at all');
+  });
+});
+
+describe('describeCallbackIssue', () => {
+  it('returns undefined when the named callback is an own function', () => {
+    const module: WasmModule = { onGeneralAudioStateChanged: () => {} };
+
+    expect(
+      describeCallbackIssue(module, 'onGeneralAudioStateChanged'),
+    ).toBeUndefined();
+  });
+
+  it('names a missing callback distinctly from a wrong-typed one', () => {
+    expect(describeCallbackIssue({}, 'onGeneralAudioStateChanged')).toBe(
+      'no own onGeneralAudioStateChanged',
+    );
+    expect(
+      describeCallbackIssue(
+        { onGeneralAudioStateChanged: 'nope' },
+        'onGeneralAudioStateChanged',
+      ),
+    ).toBe(
+      'own onGeneralAudioStateChanged, but it is not a function (got string)',
+    );
   });
 });
 
