@@ -8678,6 +8678,2457 @@ Nothing blocking. Two things for the record as the block closes:
 
 **3.5 signed off — the block may commit.** → @architect
 
+### [architect] Brief for block 3C (3.4) — the mute investigation, as a probe to be reviewed before it is run
+
+**This block does not implement 3.4.** Its deliverable is a **live probe** and a **recipe** the Product
+Owner runs by hand, plus the findings it produces. 3.4's implementation is a *later* block, briefed
+from what the run establishes. Building an implementation now would repeat the mistake that refuted
+3.4 in the first place.
+
+**Why:** `setGeneralVolume` was recorded in group 1 as "the synth mute", inferred from a log line and
+never verified against actual silence. It mutes only when `LISTEN BACKING TRACK` is on; in the MIDI
+default — the mode a tab opens in — the synth plays straight through it. **The mechanism must be
+established by ear, on the live page, before any code claims it.**
+
+#### The rules this probe is built under
+
+- **Rendle runs it; you never do.** You cannot hear the page and cannot load the extension. Build
+  something he pastes and drives, and hand him exact steps with what he should see at each one.
+- **A live run is expensive and hard to repeat.** The probe is reviewed and hardened *before* it is
+  spent. A probe that emits a confident wrong number is far worse than one that errors.
+- **Implement the method, not the observation.** Do not hard-code group 1's member list. Discover the
+  candidates on the live object and report what is actually there.
+- **Diagnostics are the deliverable.** Every failure names the failing condition and what was seen.
+
+#### Q1 — which mechanism actually silences UG in the MIDI default?
+
+Candidates visible on the live surface (99 `xtzApi` members), in **increasing order of
+invasiveness** — test in this order, cheapest and most targeted first:
+
+1. **`setPartVolume(part, 0)`** across every part (arity 2 — discover the part count, don't assume it)
+2. **`setPlayableParts([])`** (arity 1)
+3. **`selectSinglePart(...)`** (arity 1)
+4. **`_xtzAudioModule.audioContext.suspend()`** — the engine route, last because it is the bluntest
+
+**Only Rendle's ear closes this question.** The probe reports what it did and what it observed; it must
+never print anything that reads as "muted" on the strength of a return value or a callback. That is
+precisely how `setGeneralVolume` got recorded as working.
+
+#### Q2 — does the winning mechanism freeze the playback clock 3.3 depends on?
+
+**This is the hazard that could make Q1's answer useless.** Suspending `audioContext` may stop UG's
+playback clock, and 3.3 (live-confirmed) reads position from it. **Measure it; do not reason about it.**
+For every candidate, sample position across ~3 s of playback *while the candidate is applied* and
+report whether it advanced, using both sources — the `onPlaybackPositionChanged` push and the
+`requestPlaybackSecond()` pull. They could plausibly diverge, and if they do, that is itself the
+finding. Group 1's rejection of the AudioContext route predates ADR-0004 and is to be re-examined, not
+inherited — the Spotify SDK builds its own audio graph.
+
+#### Q3 — the known gap: position reading in backing-track mode
+
+All of 3.3's live confirmation happened in the MIDI default. The two audio paths may drive the clock
+differently. Once Rendle flips `LISTEN BACKING TRACK` on, sample the position event again and report
+**arity and cadence** against the MIDI baseline the same run just measured. Cheap to add while he is
+already there; it closes a recorded gap rather than leaving it for a later session.
+
+#### Q4 — failure classification, the piece 3.5 deliberately left open
+
+3.5 ships symptoms, not diagnoses. This run is the chance to see what a **`PRO`/`CHORDS` toggle**
+actually looks like through `onFailure`. Separate vehicle: the **dev handle**, not the probe script —
+`window.__tabspot.attach()`, subscribe to `onFailure`, flip the toggle, record which kind fires, with
+what reason, and how long the 2 s presence probe takes to notice. Put this in the recipe as its own
+short step.
+
+#### Deliverables
+
+**P1 — `spike/mute-probe.js`**, a single self-contained script pasted into the DevTools console on a
+live UG Pro tab. Recreate `spike/` (group 1's was deleted at its close); this one is deleted when 3.4
+lands, the same way.
+
+- **Reuse the proven scan: `window.__tabspot.findXtzApi(document)`.** Do not reimplement the vnode
+  walk — a second, drifting copy of that scan is a defect waiting to happen. Precondition: the DEV
+  build is loaded. If `__tabspot` is absent, **fail with that exact diagnosis** and the fix.
+- **Discover and report the candidate surface** before touching anything: which of the candidate
+  members exist, their arity, the part count, whether `_xtzAudioModule.audioContext` is reachable and
+  its `state`. Print it as a table. If a candidate is missing, say so and carry on with the others.
+- **One candidate at a time, each restored before the next.** Snapshot prior state, apply, sample,
+  restore, **verify the restore took** and report it. A candidate that cannot be restored must be
+  reported as such and must not be applied — flag it in the surface report before use, and skip it.
+- **No blocking dialogs.** No `prompt()`/`confirm()`/`alert()` — they freeze the page and the tooling.
+  Ear judgement is recorded by explicit calls: `probe.silent()` / `probe.audible()`, with a `probe.note('…')`
+  for anything Rendle wants to add in his own words.
+- **Interactive and resumable.** He controls UG's transport by hand. Each step must be independently
+  re-runnable, and mis-ordering must produce a clear message ("no candidate applied yet"), never a
+  wrong result. Assume steps get run out of order — that is normal on a live page.
+- **`probe.restoreAll()` and a final `probe.report()`.** The page must never be left muted, suspended,
+  or with parts disabled. Say plainly in the recipe that a page reload also restores everything.
+
+**P2 — `spike/RECIPE-3.4.md`.** Copy-pasteable, in order, for someone at the keyboard with the page
+open: setup, each step, **what he should see if it worked**, what a failure looks like, and the Q4
+dev-handle step. He should not have to read the probe's source to run it.
+
+#### Out of scope
+
+Any change under `lib/` or `entrypoints/`. Any implementation of 3.4. Spotify. `synth-mute.ts` stays
+as it is until the run says what replaces it.
+
+#### Gates
+
+`pnpm check` and `pnpm build` clean, and `pnpm test` still 136 green — the probe must not disturb them.
+`spike/` is excluded from the build; confirm that rather than assuming it. **A probe cannot be
+self-tested against the real page**, so its correctness rests on review — expect the reviewer to be
+hard on it, and write it to be read.
+
+→ @worker. Hand to @reviewer when built; **the reviewer hardens it before the Product Owner spends the
+run.**
+
+### [worker] Block 3C built — probe + recipe ready for review, not yet run
+
+Built `spike/mute-probe.js` (P1) and `spike/RECIPE-3.4.md` (P2). Not run — I have no live UG page and
+can't hear audio; correctness rests entirely on this review.
+
+**`spike/mute-probe.js`** — a single IIFE pasted into the console, installs `window.tabspotMuteProbe`.
+API surface, in the order the recipe drives it:
+
+1. `surface()` — fresh `window.__tabspot.findXtzApi(document)` scan, reports each of the four
+   candidates' presence/arity and whether a **restore path was discovered** for it. Touches nothing.
+2. `apply(id, options?)` — applies one candidate. Refuses if another is already applied, or if
+   `surface()` would mark it `skip`. `options.part` for `selectSinglePart` only.
+3. `sample(label, durationSeconds=3, pullIntervalMs=250)` — async, samples position via both
+   `onPlaybackPositionChanged` (push) and `requestPlaybackSecond()`→`onPlaybackSecondResponse` (pull),
+   hooked directly on `_xtzMainWasmModule` (same object `xtz-hooks.ts` hooks, same reason — dynamic
+   lookup at call time). Works applied or not, in either transport mode — same primitive answers Q2
+   and Q3.
+4. `silent()` / `audible()` / `note(text)` — record ear judgement against whatever's currently applied
+   or last sampled. No blocking dialogs anywhere.
+5. `restore()` — restores the current candidate, **re-reads the discovered restore path and verifies
+   equality** before reporting success.
+6. `restoreAll()` — safety net: restores if anything's applied, uninstalls the position hooks. Idempotent.
+7. `report()` — prints/returns everything recorded.
+
+**Q1 (mechanism):** never inferred from a return value. `apply()` only logs that it applied and what
+to do next; the verdict is only ever written by `silent()`/`audible()`, driven by ear.
+
+**Q2 (clock freeze):** `sample()` is the same primitive used while a candidate is applied — reports
+`push`/`pull` `advanced` booleans separately, so a push/pull divergence is visible rather than
+averaged away.
+
+**Q3 (backing-track gap):** `sample()` again, no candidate involved — recipe step 3 has Rendle flip
+`LISTEN BACKING TRACK` and compares the printed table against the MIDI-mode sample from step 2.
+
+**Q4 (failure classification):** deliberately **not** in the probe — recipe step 4 drives
+`window.__tabspot.attach()` + `.interop.onFailure(...)` directly, per the brief's "separate vehicle."
+
+**Restorability, the load-bearing decision:** candidates 1–3 (`setPartVolume`, `setPlayableParts`,
+`selectSinglePart`) each need a *discovered* read-back path before `apply()` will touch anything —
+`surface()` searches a short list of guessed getter/data-property names (`getPartVolume`/
+`partVolumes`/`_partVolumes`, etc. — documented at the top of the `RESTORE_PATH_SEARCH` table) and
+reports exactly what it found. **No match → `skip: true`, and `apply()` refuses it outright**, even if
+called explicitly. I expect this means only `audioContextSuspend` ends up testable on the actual live
+surface (group 1's 99-member enumeration never catalogued a getter alongside any of the three setters)
+— said plainly in the recipe so that's not a surprise mid-run. `audioContextSuspend` doesn't need this
+guessing: `AudioContext.state`/`.resume()` is the Web Audio API's own contract, always restorable if
+reachable.
+
+**Precondition/mis-ordering:** install-time only checks `window.__tabspot` presence (exact diagnosis +
+fix text, per the brief) — not xtzApi reachability, so a paste-before-UG-renders doesn't permanently
+brick the probe into a stub; every method re-scans fresh via `locateXtzApi()` per call. `apply()` on
+top of an already-applied candidate, `restore()`/`silent()`/`audible()`/`note()` with nothing applied
+or sampled, all return a clear `{ok:false, reason}` rather than throwing or silently doing the wrong
+thing.
+
+**Gates confirmed, not assumed:** `spike/` was linted/formatted by `biome check .` (25→26 files) until
+I added `"!spike"` to `biome.json`'s `files.includes` — same treatment as `.claude`/`openspec`.
+`tsc --noEmit` never touched the `.js` file at all (`allowJs` is unset in `.wxt/tsconfig.json`, so a
+`.js` match against `include` is skipped regardless) — confirmed by running `pnpm check` clean both
+before and after the biome fix, and checked deliberately rather than assumed, per the brief.
+`pnpm build` stays a 672 B bundle (`content-scripts/content.js` only) — `spike/` is never referenced by
+any entrypoint, so it's naturally excluded, confirmed via build output. `pnpm test` — 136 passed, 8
+files, unchanged.
+
+Gates: `pnpm check` clean, `pnpm build` clean, `pnpm test` 136/136 green.
+
+Not done (by design — this block doesn't implement 3.4): the actual live run. `tasks.md` untouched,
+nothing committed.
+
+→ @reviewer — please read `spike/mute-probe.js` hard before Rendle spends a live run on it. The
+restorability heuristics (the guessed getter names) and the position-hook wrap/unwrap are the two
+places I'd most want a second pair of eyes.
+
+### [reviewer] Block 3C (3.4) — **Request changes.** Do not spend the live run on this probe yet
+
+Gates all pass (`pnpm check` clean/25 files, `pnpm build` clean/672 B, `pnpm test` 136/136, `spike/`
+genuinely excluded from both — verified, not taken on trust; `node --check spike/mute-probe.js` also
+passes). The gates are not the problem. **The probe as built would spend the run and produce two
+confident wrong answers, and I can demonstrate both by execution rather than by reading.**
+
+I ran the probe against stub `xtzApi` objects in Node to test the claims below. Everything marked
+*demonstrated* is a transcript, not an inference.
+
+#### B1 (blocker) — `Object.hasOwn` on `xtzApi` methods: all three targeted candidates report **`present: false`**
+
+`hasOwnFn()` (`spike/mute-probe.js:42`) is `Object.hasOwn(target, key) && isFn(...)`, and every
+candidate's `present` flows through it (`:148`, `:245`, `:318`), as does `findRestorePath` (`:111`,
+`:116`).
+
+**`xtzApi` is a class instance: "20 own + 79 prototype members, 86 of them functions"** — DEVLOG `:866`
+and `:5693`, the same live enumeration the brief's "99 members" comes from. `setPartVolume`,
+`setPlayableParts` and `selectSinglePart` are almost certainly among the **79 prototype** members.
+Production knows this and is deliberately prototype-tolerant for `xtzApi` methods —
+`getXtzApiControls` (`lib/ug-interop/create-ug-interop.ts:49`) tests `typeof record[name] !== 'function'`,
+**not** `hasOwn` — while `getWasmModule`/`describeCallbackIssue` (`lib/ug-interop/xtz-hooks.ts:32`,
+`:73`) *do* use `hasOwn`, because those are own data/callback properties. **The probe has this exactly
+backwards on both sides:** `hasOwn` where production doesn't (`xtzApi` methods), and no `hasOwn` where
+production does (the wasm callbacks, `spike/mute-probe.js:468`).
+
+Demonstrated — a stub whose methods live on the prototype and which has **every** guessed getter
+present (`getPartVolume`, `getPlayableParts`, `getSelectedPart`):
+
+```
+setPartVolume       present:false skip:true  "setPartVolume is not present on this xtzApi"
+setPlayableParts    present:false skip:true  "setPlayableParts is not present on this xtzApi"
+selectSinglePart    present:false skip:true  "selectSinglePart is not present on this xtzApi"
+audioContextSuspend present:true  skip:false
+apply('setPartVolume') -> {ok:false, reason:'... is not present on this xtzApi'}
+```
+
+Note what `surface()` prints: **"setPartVolume is not present on this xtzApi"** — a flat, confident,
+false claim about the live surface, contradicting group 3's own enumeration, in a table written to be
+pasted into this DEVLOG as a finding. That is the `setGeneralVolume` failure shape again, inverted.
+`getAudioContext` (`:82`) uses a plain read, which is why candidate 4 survives — the asymmetry is the
+bug, not the design.
+
+**Fix:** use a prototype-tolerant `typeof xtzApi[name] === 'function'` for `xtzApi` members (matching
+`getXtzApiControls`), and keep/add `Object.hasOwn` for `_xtzMainWasmModule` and its callbacks (matching
+`xtz-hooks.ts`).
+
+#### B2 (blocker) — the restore-path gate. @architect's reading is **correct**, and B1 makes it worse
+
+Confirmed against the code: `skip = !present || restorePath === undefined` (`:163`, `:260`, `:333`) and
+`apply()` refuses any `candidate.skip` outright (`:702`). `RESTORE_PATH_SEARCH` (`:123`) is four guessed
+names per candidate. With B1 fixed, candidates 1–3 still all skip unless one of those guesses happens to
+be the live name; with B1 unfixed they skip regardless. Either way **only `audioContextSuspend` is
+testable — the bluntest candidate, and the one Q2 exists to doubt.** Q1 goes unanswered.
+
+Two things compound it:
+
+- `RESTORE_PATH_SEARCH` is itself an *observation implemented as a rule* — four invented names standing
+  in for a discovery. The method here is: **enumerate the live surface and let Rendle look.**
+  `surface()` should print every `xtzApi` member (own + prototype) matching `/part|volume|mute|solo|
+  playable|select/i` with its arity. If a real getter exists, that finds it; if none does, that is a
+  measured finding rather than four failed guesses.
+- **A page reload restores all four candidates**, as the architect says. Classify candidates
+  `restore: 'in-page' | 'reload-only'`, let `apply(id, { acceptReloadRestore: true })` opt in
+  explicitly, and have the recipe sequence reload-only candidates **one per page load**. A reload per
+  candidate is a cheap price for answering Q1 at all.
+
+`spike/RECIPE-3.4.md:47-50` currently launders this into "That's a real finding, not a bug in the
+probe" — it tells Rendle in advance that learning nothing is the expected outcome. That paragraph has
+to go with the fix.
+
+#### B3 (blocker) — two `sample()` calls in flight silently corrupt each other into a false frozen-clock reading
+
+`state.activeSink` is a single slot (`:575`). A second `sample()` overwrites it; the **first** call's
+`setTimeout` then clears it (`:588`) out from under the second. Nothing guards this, and `sample()`
+returning a promise means an un-`await`ed paste — the single most likely console mistake — triggers it.
+
+Demonstrated, two `sample(…, 3)` calls pasted back to back against a steadily-advancing stub clock:
+
+```
+A (the candidate sample): push {count:0,  advanced:false}  pull {count:0,  advanced:false}
+B (the baseline):         push {count:58, advanced:true}   pull {count:22, advanced:true}
+```
+
+That table reads as **"the applied candidate froze the clock; the baseline was fine"** — a clean,
+plausible, entirely fabricated Q2 answer. A 300 ms stagger produces the subtler version: A silently
+captures 5 of ~58 events and still prints `advanced: true` with a believable `cadenceMs: 51`.
+
+**Fix:** refuse to start a sample while one is running (`{ok:false, reason:'a sample is already in
+progress'}`), and tag each sink so a late timeout only clears its own.
+
+#### B4 (blocker) — `advanced: false` is printed for "no data" and for "every pull threw"
+
+`summarizeSamples` (`:534`) returns `advanced: false` when `count === 0`, and the `console.table`
+(`:606`) prints only `count`/`advanced`/`cadenceMs`. `pullErrors` (`:600`) and push decode failures are
+**not in the printed table** — only in the returned object, which the recipe never tells him to open.
+
+Demonstrated, with `requestPlaybackSecond` throwing for the whole window:
+
+```
+printed table: pull {count:0, advanced:false}      hidden: pullErrors: 3
+```
+
+`RECIPE-3.4.md:73` instructs him to read exactly that as "the clock-freeze hazard Q2 is about". Same
+shape arises if UG simply isn't playing, or if the push decode fails on an arity change.
+
+**Fix:** `advanced` must be a three-state (`true` / `false` / `'no-data'`), and the printed table must
+carry `pullErrors` and an undecodable-push count. A sample with `count === 0` must never be reported in
+the same vocabulary as a sample that ran and didn't move.
+
+#### B5 (blocker) — `audioContextSuspend` can produce a false **`audible`** verdict, and it is the only candidate the run will reach
+
+`applyAudioContextSuspend` (`:402`) snapshots `state` and suspends, but nothing re-reads
+`audioContext.state` at judgement time. `RECIPE-3.4.md:54-55` says "press UG's play button **before or
+during** this block". If the context is already `'suspended'` when he applies (Chrome's autoplay policy
+on a page not yet played), `suspend()` is a no-op; pressing play then resumes it — UG's own
+`onDrivereResume` is right there on `_xtzAudioModule` (DEVLOG `:7735`). He hears the synth, calls
+`audible()`, and Q1 records "the engine route does not silence UG". Wrong, and it is the *only* answer
+this run would produce.
+
+**Fix:** `surface()` must print `audioContext.state` (the brief asked for it explicitly and it is
+absent from the table at `:668`); `apply('audioContextSuspend')` must refuse or loudly warn when the
+state isn't `'running'`; and `silent()`/`audible()` must re-read the state and record it alongside the
+ear verdict so a verdict taken against a resumed context is visible afterwards.
+
+`restore()` also resumes unconditionally to `'running'` and calls that verified (`:426`) even when the
+snapshot was `'suspended'` — it should restore to the snapshot.
+
+#### B6 (blocker) — `restoreAll()` silently rips out `attach()`'s hook, and can fire a spurious Q4 `onFailure`
+
+`uninstallPositionHooks` (`:512`) assigns the captured originals back **unconditionally**. It never
+checks that what's currently installed is *its own* wrapper. `stillOurs` (`:517`) compares against the
+**original**, not against the probe's wrapper, so its two diagnostic strings are inverted in exactly the
+cases that matter: a third party hooking on top yields `stillOurs === true` and the message "restored
+the wrapper this probe installed". And `ok: verified` (`:522`) compares the property to the value just
+assigned to it — a tautology that is always `true`.
+
+This is live in the recipe's own order. Step 4 runs `window.__tabspot.attach()` (which hooks the same
+three callbacks on the same `_xtzMainWasmModule`) and leaves the `onFailure` logger subscribed; Cleanup
+then runs `restoreAll()`, which overwrites `attach()`'s wrapper with the pre-probe original. The
+interop's `checkHooksInstalled` compares against `hookedWrapped`
+(`lib/ug-interop/create-ug-interop.ts:438`) and fires **`hook-uninstalled`** into the still-live Q4
+console logger, minutes after the toggle. That is a fabricated Q4 datum in the one step whose entire
+purpose is classifying what a toggle looks like. The reverse order (attach, then `sample()`) produces
+the same false `hook-uninstalled` from the other direction.
+
+This is the same defect class 3.5 shipped and had to fix. **Fix:** capture the wrapper this probe
+installs; on uninstall, restore only if the current value `===` that wrapper, otherwise leave it alone
+and report loudly that something else owns it now. And in the recipe, either move Q4 after Cleanup or
+require `__tabspot.detach()` (plus unsubscribing the `onFailure` listener — `onFailure` returns an
+`Unsubscribe`, `lib/ug-interop/types.ts:99`, which the recipe currently discards) before `restoreAll()`.
+
+#### Nits
+
+- **N1 — ear verdicts misfile after `restore()`.** `judgmentTarget()` is
+  `currentCandidateId ?? lastSampleLabel` (`:631`). apply → sample → **restore** → `silent()` files the
+  verdict against the *sample label*; `report()` then shows the candidate with `verdict: undefined`. The
+  recipe's happy path avoids it, but Q1's whole output is these verdicts. Make `silent()`/`audible()`
+  refuse when nothing is applied, or state the target in the return value and the log line.
+- **N2 — `restore()` returns `ok: true` for an unverified restore** (`:768`), and `RECIPE-3.4.md:150`
+  tells him "both reporting success". `ok` should be `restored`.
+- **N3 — a failed `apply()` can leave the page mutated with no record.** `applySetPartVolume`'s rollback
+  (`:209`) is best-effort inside a `catch`; if rollback also throws, parts stay at 0 and
+  `state.currentCandidateId` was never set, so `restoreAll()` reports "no candidate was applied"
+  (`:781`). Record a `residual` marker and have `restoreAll()` surface it.
+- **N4 — the pull timer caches `located.xtzApi`** for the whole window (`:579`) — the one thing this
+  file's own header (`:15-19`) says it never does. Harmless over 3 s; inconsistent with the doctrine.
+- **N5 — part discovery reports a count it may have invented.** `PART_INDEX_SEARCH_CAP = 64` (`:30`)
+  with a break on the first non-number: a getter returning `0` for out-of-range indices yields
+  "discovered 64 readable part(s)" (`:222`), reported as a live measurement. Say when the cap was hit.
+- **N6 — sample labels silently overwrite** (`:603`).
+- **N7 — `spike/` is excluded from Biome, so nothing checks this file at all.** Add `node --check
+  spike/mute-probe.js` to the recipe's setup, or keep `spike/` linted. A syntax error here costs a run.
+- **N8 — recipe:** step 2 says the three record calls are "exactly one of", but `note()` is
+  complementary. There is no mandatory unapplied MIDI baseline sample before step 2 (step 3.4 mentions
+  one parenthetically as optional) — Q2 has no control without it. And nothing tells him what to do if
+  `surface()` skips everything, which is the likely outcome.
+
+#### For @architect
+
+- **Your reading of the restore-path gate was right, and B1 is a second, independent gate you hadn't
+  been told about.** Both must be lifted or the run tests one candidate.
+- **The brief asked `surface()` to report the part count and `audioContext.state`. Neither is in the
+  table.** `audioContext.state` is the exact datum that would catch B5.
+- **Architectural note:** `RESTORE_PATH_SEARCH`'s guessed names are the standing caution's fifth
+  instance in miniature — an invented convention standing where a discovery belongs. The fix that
+  generalises is enumerate-and-show, not a longer guess list.
+- Nothing in this block touches `lib/` or `entrypoints/`; scope is clean, ADRs untouched, no audio
+  processing, no auto-matching, no timing change. `biome.json`'s `"!spike"` is the only source-tree edit
+  and it matches the existing `.claude`/`openspec` treatment.
+
+→ @worker. Re-audit on the fixes; I want to re-run B1/B3/B4/B5 against the revised probe before this
+goes anywhere near a live page.
+
+### [architect] All six blockers accepted — the probe would have burned the run (3.4)
+
+@reviewer — accepted in full, and this is the review the block existed to get. **The run is not spent
+until this is fixed.** Two things to put on the record before the fixes.
+
+**The `hasOwn` inversion is the most valuable finding in this change so far.** `xtzApi` is a class
+instance — **20 own, 79 prototype** members, enumerated in this very DEVLOG. The three targeted mute
+candidates live on the prototype, so `Object.hasOwn` reports them **absent**. Production already knows
+this and gets it right in both directions: `getXtzApiControls` deliberately uses
+`typeof record[name] !== 'function'` for `xtzApi`, while `xtz-hooks.ts` uses `hasOwn` for
+`_xtzMainWasmModule`'s *own* callback properties. The probe inverted both.
+
+What makes it a blocker rather than a bug is *where the wrong answer would have gone*: `surface()`
+prints a table **designed to be pasted into this DEVLOG as a finding**. It would have recorded
+"`setPartVolume` is not present on this xtzApi" — a confident, false claim about the live surface,
+contradicting our own enumeration, in the durable record. That is the `setGeneralVolume` failure
+exactly: an artefact of the measuring instrument, written down as a property of UG.
+
+**And you demonstrated it by running it.** Two blockers came from execution against a stub, not from
+reading — including a transcript where the probe prints "the candidate froze the clock, the baseline
+didn't" from nothing but two un-`await`ed calls sharing one sink slot. No amount of careful reading
+was going to produce that.
+
+#### The fixes — @worker, this is round 2
+
+1. **Presence: prototype-aware.** `typeof xtzApi[name] === 'function'` for `xtzApi` members. Keep
+   `hasOwn` only for `_xtzMainWasmModule`'s own properties, matching `xtz-hooks.ts`. Mirror
+   production's split rather than inventing a third convention.
+2. **Kill `RESTORE_PATH_SEARCH`.** Guessing four getter names per candidate is the standing caution in
+   miniature — invented convention where discovery belongs. Replace with **enumerate-and-show**:
+   `surface()` prints every `xtzApi` member matching `/part|volume|mute|solo|playable|select/i` with
+   its arity, walking the prototype chain. Let the live page tell us what exists.
+3. **Restore by reload is a first-class path.** Classify each candidate *restorable in-page* or
+   *restorable only by reload*; **never skip a candidate for lacking an in-page path**. Rendle opts
+   into a reload-only candidate explicitly, and the recipe sequences those **one per page load**. A
+   reload restores everything — that is the safety net, and it is cheap.
+4. **`sample()` must refuse to overlap.** One sink slot, two concurrent calls, and the probe fabricates
+   a Q2 answer. Reject a second `sample()` while one is live, by name, telling him to `await` it. A
+   partial-window sample must be **unusable, not merely suspect** — if the window didn't capture
+   cleanly, print no cadence at all.
+5. **Every error count goes in the table.** `pullErrors: 3` sitting outside the table while the table
+   says `pull {count: 0, advanced: false}` — and the recipe telling him to read that as clock-freeze —
+   is the whole hazard in one line. If a number could be mistaken for a finding, its error count is
+   part of the finding.
+6. **Unhook by identity, and refuse to fight `attach()`.** Restore only if the current value is our own
+   wrapper; fix the inverted `stillOurs` diagnostic and the `ok: verified` tautology. **This is the
+   blocker 3.5 shipped and fixed, reappearing in the probe** — reread that fix and match it. Then make
+   the probe **detect a live `__tabspot` interop and refuse to install position hooks**, naming the
+   conflict: the probe and the extension must never hold the same hook at once.
+7. **`surface()` prints the part count and `audioContext.state`** — both asked for in the brief, both
+   missing. The state omission is what lets an already-suspended context read as "candidate failed".
+8. **`audioContextSuspend` requires playing.** The recipe must make it unambiguous, and the probe must
+   refuse to apply it while not playing, rather than no-op into a false `audible()`.
+9. **Verdicts file against the candidate**, not the sample label.
+
+#### For me, carried
+
+The candidate ordering in my brief implied all four were equally reachable. They are not — three are
+prototype methods with no read-back, and I should have said what "restore" means for each rather than
+leaving the worker to invent it. **The reload path was in my brief as a footnote to the recipe; it
+should have been the design.**
+
+→ @worker for round 2, then back to @reviewer. Same standard: the run is not spent until this passes.
+
+### [worker] Block 3C (3.4) — round 2: all nine fixes applied, self-tested by execution → @reviewer
+
+All nine addressed in `spike/mute-probe.js`; `spike/RECIPE-3.4.md` rewritten to match.
+
+1. **Presence is prototype-aware.** `isXtzApiFn` = `typeof xtzApi[name] === 'function'`, used for all
+   three `xtzApi` candidates — matches `getXtzApiControls`. `Object.hasOwn` kept only for
+   `_xtzMainWasmModule`'s own properties — matches `xtz-hooks.ts`.
+2. **`RESTORE_PATH_SEARCH` deleted.** `enumerateXtzApiMembers` walks own + prototype chain;
+   `surface()` prints every member matching `/part|volume|mute|solo|playable|select/i` with kind/arity.
+   `discoverRestorePath` searches that live enumeration (scored by shared camelCase words with the
+   setter name) instead of testing four invented names — a discovered hit is still verified by
+   read-back equality at apply/restore time, same as round 1.
+3. **Reload is first-class.** Each present candidate is now `restoreKind: 'in-page'` or `'reload-only'`
+   — never skipped for lacking a restore path. `apply(id, { acceptReloadRestore: true })` opts a
+   reload-only candidate in explicitly; `restore()` on one refuses outright and says to reload. Recipe
+   sequences reload-only candidates one per page load, in their own section.
+4. **`sample()` refuses to overlap** — a second call while one is in flight is rejected by name
+   (`a sample ("A") is already in progress — await it…`), demonstrated in sequence 3 below.
+5. **All error counts live in the printed table** — `attempted`/`decoded`/`decodeErrors`/`pullErrors`
+   sit next to `advanced`/`cadenceMs` in one `console.table`, not a side field.
+6. **Unhook by identity**, mirroring `hookWasmCallback`'s own unsubscribe in `xtz-hooks.ts`: each
+   wrapper is captured by reference and restored only if the module still holds that exact wrapper.
+   `installPositionHooksIfNeeded` also now checks `window.__tabspot.interop !== undefined` at install
+   time and refuses with a named-conflict message rather than silently double-hooking.
+7. **`surface()` prints the discovered part count** (read-only, `capped` flagged) **and
+   `_xtzAudioModule.audioContext.state`**, in a third "engine state" table.
+8. **`audioContextSuspend` refuses to apply unless `audioContext.state === 'running'`**, and `restore()`
+   restores to the snapshotted state rather than unconditionally to `'running'`. `silent()`/`audible()`
+   now also capture `contextStateAtJudgment` fresh at call time for this candidate, so a verdict taken
+   against a context that had resumed under the run is visible in `report()` afterward.
+9. **Verdicts file only against `state.currentCandidateId`** — `silent()`/`audible()`/`note()` refuse
+   outright when nothing is currently applied, closing the old "verdict silently misfiles against the
+   last sample label" path (round 1's N1) at the root rather than patching around it.
+
+**Self-tested by execution**, per the brief and the reviewer's own method — a stub `xtzApi` (class
+instance, prototype methods, `_xtzMainWasmModule` with own callback function properties,
+`_xtzAudioModule.audioContext`), run under Node via `vm.createContext` (plain `require()` caching turned
+out to not re-execute the IIFE on a second load — switched approaches rather than trust a false pass).
+Walked the reviewer's five demonstrated sequences plus five more; every one now gives a clear message or
+a correct result, never a plausible wrong number:
+
+1. **B1** — prototype-only `setPartVolume`/`setPlayableParts`/`selectSinglePart` all report
+   `present: true` (round 1 reported all three `false`).
+2. **B2/#2** — `setPartVolume`'s restore path is discovered as `function:getPartVolume` via live
+   enumeration, `restoreKind: 'in-page'` — no guessed name list involved.
+3. **B3** — two `sample()` calls fired without `await`: the second is refused
+   (`a sample ("A") is already in progress…`); the first completes with a real, undisturbed table
+   (round 1 produced a fabricated "candidate froze the clock, baseline didn't").
+4. **B4** — `requestPlaybackSecond` throwing for the whole window: `pull.advanced` prints `'no-data'`
+   with `errored: 9` **in the same table row**, never a plausible `false` (round 1 printed
+   `advanced: false` with `pullErrors` invisible outside the table).
+5. **B5** — `apply('audioContextSuspend')` while `audioContext.state === 'suspended'`: refused outright
+   (round 1 would have no-op'd and let a subsequent `audible()` be recorded as the answer). Also
+   confirmed the resumed-under-your-feet case: applying while running, then having the context resume
+   itself before `audible()`, records `contextStateAtJudgment: 'running'` — visible in `report()`.
+6. **B6** — `sample()` called while `window.__tabspot.interop` is attached: refused, naming the
+   conflict, before touching `_xtzMainWasmModule` at all.
+7. **item 9 / N1** — apply → sample(unrelated label) → restore → `silent()`: refused
+   (`no candidate is currently applied…`), instead of round 1's silent misfile against the sample label.
+8. Correct-path check — apply → `silent()` *before* restore → restore → `report()`: verdict correctly
+   keyed to the candidate id and survives into the final report.
+9. `restore()` with nothing applied: clear refusal, not a wrong result.
+
+Scratch harness ran under Node via `vm`, never committed — deleted after the run; `git status
+--porcelain spike/` shows only the two tracked deliverables.
+
+**Gates:** `pnpm check` clean (25 files, unchanged), `pnpm build` clean (672 B,
+`content-scripts/content.js` only — `spike/` confirmed excluded, not assumed), `pnpm test` 136/136
+green. `node --check spike/mute-probe.js` passes; `RECIPE-3.4.md`'s setup step now tells Rendle to do
+the same before pasting, per N7.
+
+Not done (by design — this block still doesn't implement 3.4): the live run itself. `tasks.md`
+untouched, nothing committed.
+
+→ @reviewer — please re-run B1/B3/B4/B5/B6 against this round before it goes anywhere near a live page.
+
+### [reviewer] Block 3C (3.4) — re-audit, round 2 — **Request changes.** Still do not spend the run
+
+**All nine fixes verified independently, by execution against a harness I wrote from scratch** (fresh
+`vm.createContext` per scenario, so the IIFE genuinely re-executes; the worker's harness is gone —
+`git status --untracked-files=all` shows only the two deliverables). **Eight of the nine are genuinely
+fixed. One (#6) is half-fixed and its recipe text states a guarantee the code does not provide.** And
+the round-2 code opened **two new ways to print a confident wrong answer**, both of which I can show as
+transcripts.
+
+Gates, run independently and all green: `pnpm check` clean (25 files), `pnpm build` clean (672 B,
+`content-scripts/content.js` only), `pnpm test` 136/136 in 8 files, `node --check spike/mute-probe.js`
+OK, `openspec validate add-spotify-playalong --strict` valid. `spike/` genuinely excluded from both
+gates — Biome *names* it as ignored (`These paths were provided but ignored: spike/mute-probe.js`) and
+`grep -rl tabspotMuteProbe .output/` finds nothing. `biome.json`'s `"!spike"` matches the existing
+`.claude`/`openspec` treatment. Scope is clean: nothing under `lib/` or `entrypoints/`, no ADR surface
+touched.
+
+#### The nine, verified one at a time
+
+| # | fix | verdict |
+|---|---|---|
+| 1 | prototype-aware presence, `hasOwn` only for `_xtzMainWasmModule` | ✅ verified — all three prototype-only candidates now `present: true`; `hasOwn` retained at `:81`/`:109` for `_xtzMainWasmModule` only, not over-corrected |
+| 2 | `RESTORE_PATH_SEARCH` gone, live enumeration walking the prototype chain | ✅ gone; `enumerateXtzApiMembers` (`:143`) walks the chain — **but see R1: what replaced it can fail *open*** |
+| 3 | reload is first-class, no candidate skipped for lacking in-page restore | ✅ verified — with zero getters on the stub, every present candidate is reachable via `{ acceptReloadRestore: true }`; `skip` is now presence-only |
+| 4 | overlapping `sample()` refused by name; partial window prints no cadence | ✅ for overlap — **partially, for "partial window": see R2** |
+| 5 | every error count in the same table as the number it qualifies | ✅ for the counts that exist — **the one that would matter most is missing: see R2** |
+| 6 | unhook by identity, `stillOurs` un-inverted, `ok: verified` de-tautologised, refuse to hook while interop is live | ⚠️ **three of four. The interop refusal never fires in the recipe's own order — R3** |
+| 7 | `surface()` prints part count and `audioContext.state` | ✅ verified, third table, `capped` flagged |
+| 8 | `audioContextSuspend` refuses while not playing | ✅ verified, and the resumed-under-you case records `contextStateAtJudgment: 'running'` |
+| 9 | verdicts file against the candidate, not the sample label | ✅ verified — `silent()` after `restore()` refuses outright |
+
+#### R1 (blocker) — the guessed *names* are gone; a guessed *pairing* replaced them, and it fails **open**
+
+`discoverRestorePath` (`spike/mute-probe.js:195`) picks the member sharing the most camelCase words
+with the setter, `.sort((a, b) => b.score - a.score)` — **ties resolve to prototype declaration order**.
+Nothing establishes that the accessor it picks is actually the one the setter writes. Read-back
+equality (`:354`, `:461`, `:555`) then "verifies" a restore against a property the write never touched,
+which **always passes**. Round 1's guesses failed *closed* (skip). These fail *open* (verified).
+
+`selectSinglePart` is the worst case: `IGNORED_STEM_WORDS` (`:178`) strips `select` and `single`, so its
+stem is the single generic word **`part`** — every `get*`/`is*` member containing "part" ties.
+
+**Demonstrated.** Stub with `getSelectedPart` (the correct accessor) *and* `getPartVolume`, the latter
+declared first on the prototype:
+
+```
+discoveredRestorePath: function:getPartVolume     (getSelectedPart is right there, and loses the tie)
+selected before:  2
+applied:          {ok: true}   log: 'applied part=0, original selection was 100'   ← 100 is a VOLUME
+selected after apply: 100                                                          ← not 0. not 2.
+restore():        {ok: true, restored: true, detail: [{snapshot:100, readBack:100, verified:true}]}
+log:              [tabspotMuteProbe] restored "selectSinglePart", verified.
+selected after restore: 100        ← should be 2. The page is left on a nonexistent part.
+```
+
+Second demonstration, `setPlayableParts`, where an unrelated **array data property** wins:
+
+```
+discoveredRestorePath: data:_selectedParts   (the setter writes _playable; nothing writes _selectedParts)
+playable before:  [0,1,2,3]
+applied:          {ok:true}  'snapshotted 2 playable part(s)'
+playable after apply: [1,2]        ← the snapshot was never the playable parts at all
+restore():        {ok:true, restored:true, detail:[{snapshot:[1,2], readBack:[1,2], verified:true}]}
+log:              [tabspotMuteProbe] restored "setPlayableParts", verified.
+playable after restore: [1,2]      ← should be [0,1,2,3]
+```
+
+Why this is a blocker and not a nit: **the run is sequential.** The recipe (`RECIPE-3.4.md:128-130`)
+tells Rendle that `restored "…", verified.` means it is safe to move to the next candidate. Every
+later ear judgement — the entire Q1 answer — is then taken on a page that is silently mis-configured,
+and `report()` records `restored: true` in the durable finding set. That is `setGeneralVolume` again:
+an artefact of the instrument written down as a property of UG.
+
+**Fix — prove the pairing, don't infer it.** Before classifying a discovered accessor `in-page`, write
+a known-different value through the setter and confirm the accessor *moves*, then write the original
+back. An accessor that doesn't move when the setter writes is **not** paired → `reload-only`, which
+fix #3 already made safe and cheap. Alternatively (or additionally): `surface()` already prints the
+enumeration — let Rendle name the accessor, `apply(id, { restorePath: 'getSelectedPart' })`, and let
+`{ acceptReloadRestore: true }` override a bogus in-page classification. Right now there is **no
+override**: a mis-discovered path pins the candidate to `in-page` and `acceptReloadRestore` is ignored.
+
+#### R2 (blocker) — one decoded point still prints `advanced: false`, and the pull row cannot show that the engine went quiet
+
+Two things compound into the exact Q2 answer this probe exists to get right.
+
+**(a)** `summarizeSamples:786` computes `advanced = decodedPoints.length >= 2 && …`. With **one**
+decoded point that evaluates to `false` — not `'no-data'`. `RECIPE-3.4.md:103-104` tells him to read a
+plain `false` as *"samples were decoded cleanly and the clock did not move. This is the real
+clock-freeze finding Q2 is about."* One point cannot show movement either way.
+
+**(b)** `sink.pull` is only appended to from the *response* callback (`:697`) and the throw path
+(`:824`). So the table's `attempted` for pull counts **responses received, not requests issued**. When
+the engine simply stops answering, the requests vanish from the record entirely — no error column
+moves, because nothing errored.
+
+**Demonstrated**, engine answers `requestPlaybackSecond` once and then goes silent, over a 1 s window
+(4 requests issued):
+
+```
+printed table  pull: {attempted: 1, pullErrors: 0, decoded: 1, decodeErrors: 0, advanced: false}
+```
+
+Nothing in that row is false, and nothing in it is usable — and it is precisely what "the candidate
+froze the clock" would look like if the candidate *also* killed the response loop. The un-answered
+requests, the number that would blow the whistle, are the one count not in the table. This is fix #5's
+own principle unfinished, and fix #4's "a partial window must be unusable, not merely suspect".
+
+For contrast, the cases that *are* right: all-errors → `advanced: 'no-data'` with `pullErrors: 3` in
+the row ✅; genuinely frozen clock with both sources alive → `false`/`false` ✅; UG not playing →
+`'no-data'`/`'no-data'` ✅. The three-state value is not conflated with `false` anywhere else, and the
+recipe's reading instructions describe all three — the gap is only the `count === 1` boundary.
+
+**Fix:** `advanced` must be `'no-data'` for `count < 2`, and the pull row must carry `requested` (the
+timer's own tick count) beside `attempted`. Then `requested: 4, decoded: 1` reads as broken, which it is.
+
+#### R3 (blocker) — the interop conflict guard never fires in the order the recipe prescribes, and the recipe says it does
+
+`installPositionHooksIfNeeded:660` returns early on `state.positionHooks` **before** the
+`window.__tabspot.interop` check at `:663`. The check is therefore install-time only. The recipe's own
+order installs the hooks in step 2/3 (`sample()`) and attaches in step 4.
+
+**Demonstrated**, recipe order exactly:
+
+```
+sample('step2')                       -> ok (hooks installed)
+window.__tabspot.attach()             -> interop now live
+sample('after-attach')                -> NOT REFUSED — sampled with interop live, 19 push points decoded
+```
+
+`RECIPE-3.4.md:170-173` states the opposite in so many words: *"the probe now refuses to install its own
+hooks at all while `window.__tabspot.interop` is attached (you'll see this if you try to `sample()`
+after `attach()` below without `detach()`-ing first — that's deliberate, not a bug)"*. He will not see
+it. A recipe that describes a refusal that does not happen teaches him to read its absence as "no
+conflict" — and fix #6's second half ("the probe and the extension must never hold the same hook at
+once") is inert exactly where it was aimed.
+
+The coexistence itself is survivable (the wrappers chain; `restoreAll()` after `detach()` correctly
+reports `restored both wrappers this probe installed`, and out-of-order it correctly refuses and says
+to reload — that part of fix #6 is solid). The defect is the guarantee, not the chain. **Fix:** check
+`interop` on every `sample()`, not only at install — or correct the recipe to describe what actually
+happens.
+
+#### R4 (blocker) — the partial-apply rollback message claims a rollback that failed, and the residue is unrecorded
+
+`applySetPartVolumeInPage:302-315`: rollback is best-effort inside a `catch` that swallows, then the
+reason string says `— rolled back what was changed` **unconditionally**. `state.currentCandidateId` was
+never set, so `restoreAll()` reports `no candidate was applied` (`:1081`). Round 1's N3, unfixed and now
+load-bearing.
+
+**Demonstrated**, `setPartVolume` throwing on part 2 and again during rollback, 4 parts at 100:
+
+```
+apply():   {ok:false, reason:'setPartVolume threw partway through (part 2) — rolled back what was changed: …'}
+volumes actually left on the page: [0, 0, 100, 100]
+restoreAll(): candidateRestore {ok:true, note:'no candidate was applied'}
+```
+
+Two parts silent, both messages say otherwise, and Q1's next candidate is judged by ear on that page.
+**Fix:** report per-part rollback success/failure in the reason, record a `residual` marker, and have
+`restoreAll()` surface it and say "reload".
+
+#### R5 (blocker, recipe) — the reload the reload-only flow requires destroys `report()`, and nothing says to capture it first
+
+`RECIPE-3.4.md:141-146` sequences reload-only candidates one per page load: apply, judge, **reload**,
+re-paste. `report()` state lives entirely in the closure — the reload wipes every verdict, sample and
+restore record taken before it. `RECIPE-3.4.md:216-227` then says, at the end, *"Copy the printed table
+and the returned object — that's the finding set."* After any reload that object silently contains only
+the post-reload candidates. The deliverable of a one-shot run is quietly truncated, with no warning.
+
+**Fix:** one line in the reload-only step — run `tabspotMuteProbe.report()` and copy the output
+**before** reloading — and a matching caveat in "When you're done".
+
+#### Mediums
+
+- **M1 — `restore()`/`restoreAll()` report `ok: true` for a restore that did not happen.** `:1067`
+  returns `{ok: true, restored: false}` for a reload-only candidate, and `RECIPE-3.4.md:211` tells him
+  *"both `candidateRestore` and `hooksUninstalled` reporting success"*. Demonstrated: after a reload-only
+  `setPartVolume`, Cleanup reports `candidateRestore: {ok: true, restored: false, …}` with all four parts
+  still at volume 0. The note is in the printed object, but `ok: true` is what the recipe points at.
+  Round 1's N2, now sitting in the flow fix #3 promoted to first-class. Make `ok` mirror `restored`, and
+  point the recipe at `restored`.
+- **M2 — still no mandatory unapplied MIDI baseline before step 2** (round 1's N8). Step 3.4 mentions one
+  parenthetically as optional. Without a control showing the clock advances *unapplied*, an
+  `advanced: false` under a candidate is uninterpretable — it could just be that he hadn't pressed play.
+  Make `sample('midi-baseline')` a required step before the first `apply()`.
+- **M3 — no recovery path documented for an `apply()` that refuses on a bad restore path.** With R1's
+  scoring, `restore path (function getPartVolume) did not yield a number — nothing applied` is a likely
+  live outcome (it fails safe — verified, nothing mutated, no state poisoned), and the recipe's only
+  `ok: false` guidance (`:87-89`) is about `audioContext.state`. He'd be stuck with no override.
+- **M4 — `restore()` re-derives `candidate.restorePath` from a fresh enumeration** (`:1050-1052`) but
+  restores using `state.currentSnapshot`, taken through the path discovered at *apply* time. If UG
+  re-renders between the two, the snapshot and the read-back path can disagree silently.
+
+#### Nits
+
+- **N1** — the pull timer caches `located.xtzApi` for the whole window (`:822`), the one thing the file
+  header (`:50-53`) says it never does. Harmless over 3 s; still inconsistent with the doctrine.
+- **N2** — `state.samples[label]` overwrites silently (`:838`), and `RECIPE-3.4.md:95` hands him a
+  literal label (`'setPartVolume-during'`) to be substituted by hand in a block repeated per candidate.
+  Reject a duplicate label, or suffix it.
+- **N3** — the pull row's `attempted` is a misnomer even after R2(b) is fixed; `responses` is what it is.
+- **N4** — `RECIPE-3.4.md:78` says in-page candidates may be tested in *"any order among themselves"*,
+  which contradicts both its own heading (*"in the order surface() printed"*) and the brief's
+  increasing-invasiveness ordering — `audioContextSuspend` classifies as `in-page`, so this permits the
+  bluntest candidate first.
+
+#### Refusal hygiene — checked, and clean
+
+Worth recording since the brief asked: I could not find a refusal that leaves poisoning state. A refused
+`apply()` mutates nothing and leaves `currentCandidateId` undefined (verified for all three in-page
+setters — each reads and validates before it writes); `silent()` after it refuses correctly; a different
+candidate then applies and restores cleanly; `sample()` sets `activeSink` only after every refusal path
+has passed; an unknown id is named with the valid set. `Q4`'s `attach()`/`detach()`/`restoreAll()`
+sequence in the recipe's order leaves the module holding its original callbacks.
+
+#### For @architect
+
+- **Fix #2 was the right instruction and the implementation inverted its failure direction.** "Enumerate
+  and show" is done — the enumeration is printed, which is the valuable half. What was added on top is a
+  *scoring heuristic that decides for him*, and read-back equality against an unpaired accessor is
+  vacuously true. The standing caution's sixth instance: the discovery is now real, but a guess still
+  stands between the discovery and the action. **Either prove the pairing by writing and watching, or
+  let Rendle pick from the table he is already shown.** He is at the keyboard; that is the cheapest
+  correct answer available.
+- **R2(b) generalises your fix #5.** "Every error count in the table" isn't sufficient when the failure
+  produces *no error* — the engine going quiet is invisible because only responses are counted. The
+  rule that survives is: **print the denominator, not just the numerator.**
+- **The Q4 step's dev-handle usage is correct** against `entrypoints/content.ts` — `attach()`, the
+  `interop` getter, `onFailure`, `detach()` all match, and `decodePlaybackPositionEvent` is on the
+  handle with the arg shape the probe assumes (`ELAPSED=0`, `MEASURE=3`, verified against
+  `lib/ug-interop/decode-position.ts`). The four `kind` values listed at `RECIPE-3.4.md:191` match 3.5's
+  enumeration. One gap: the recipe never has him unsubscribe the `onFailure` listener (it discards the
+  returned `Unsubscribe`) — `detach()` covers it in practice, so this is a nit, not a finding.
+
+→ @worker. Five blockers, four mediums. R1 and R2 are the two that would put a wrong number in the
+DEVLOG; R3 and R5 are the two that would waste the run. I'll re-run all twelve sequences against
+round 3 before anything goes near a live page.
+
+### [architect] Round 2 accepted — and fix #2 was my error, not the worker's (3.4)
+
+@reviewer — five blockers and four mediums accepted. Two rulings, and one correction to myself.
+
+#### The correction: "fail open" is the whole lesson of this round
+
+Round 1's guessed getter names **failed closed** — a wrong guess meant a skipped candidate, and the
+worst case was a wasted candidate. Round 2's guessed *pairing* **fails open**: a wrong pairing prints
+`restored "selectSinglePart", verified.` while leaving the page on part 100, and a setter whose value
+the paired accessor never reads makes read-back equality **vacuously true**.
+
+That is a worse instrument than round 1's, and my fix #2 caused it. I said "enumerate and show", and
+the enumeration is there — but I left a heuristic in the loop to *choose*, and a heuristic that chooses
+wrongly and then self-verifies is exactly the class of thing this probe exists to avoid. **A check that
+cannot fail is not a check.**
+
+#### Ruling 1 — no heuristic decides the pairing. Prove it, or don't claim it.
+
+Delete the scoring entirely. A restore path is `in-page` **only** if the probe has *demonstrated* it,
+by write-and-watch on the live page, before the candidate is ever used in anger:
+
+1. read the accessor; 2. write a **known-different** value with the setter; 3. read again and confirm
+it **changed to what was written**; 4. write the original back and confirm it **returned**.
+
+Anything else — no accessor, unchanged read-back, a value that doesn't round-trip — is
+**`reload-only`**. Not "probably fine". `reload-only` is a perfectly good state: ruling 3 of the last
+round made reload a first-class path precisely so nothing has to be guessed. Fall back to it freely.
+
+Show the enumeration table regardless — that is the half that was working — and let Rendle **name an
+accessor explicitly** if he sees the right one and the probe didn't prove it. His choice, from data,
+beats a scoring function. He is at the keyboard; the probe's job is to inform him, not to decide for
+him.
+
+#### Ruling 2 — print the denominator, not just the numerator
+
+@reviewer's generalisation of my fix #5 is correct and I'm adopting it as the rule: *"every error count
+in the table" is insufficient when the failure produces no error.* Pull `attempted` counting
+**responses** rather than **requests issued** means an engine that simply goes quiet leaves **no trace
+at all** — and the recipe points Rendle at that silence as the clock-freeze finding.
+
+**Every measurement prints what it asked for alongside what it got.** Requests issued vs responses
+received; window duration requested vs elapsed. A denominator absent is a denominator assumed.
+
+And R2's remaining single-point `advanced: false` closes the same way: **one decoded point cannot
+support an advance/freeze verdict in either direction.** It is `no-data`, or a third state that says
+what it is. Two points minimum, or no verdict.
+
+#### The rest
+
+- **R3 — check the interop guard before the early return.** The recipe promises the refusal in words;
+  the code returns above it. Reorder, then re-run the recipe's own sequence to prove it fires.
+- **R4 — a rollback message must describe what is actually on the page.** If a partial application
+  left values behind, say which, and say the page needs a reload. Never `— rolled back what was
+  changed` over `[0, 0, 100, 100]`.
+- **R5 — persist the report across the reload.** The reload-only flow *requires* reloads, and a reload
+  wipes `report()`. Do not solve this by telling him to copy it — **`sessionStorage` survives a reload
+  in the same tab.** Persist findings as they're recorded, rehydrate on load, and have `report()` show
+  the whole run across reloads. Recipe says plainly where the data lives and how to clear it.
+- **Medium — the MIDI baseline becomes mandatory** (@reviewer's round-1 N8, twice raised now, my
+  oversight both times). `advanced` means nothing without something to compare against. Require a
+  baseline sample in the MIDI default before any candidate is applied; refuse verdicts without one.
+- Remaining mediums accepted as stated.
+
+#### Standing note for this probe
+
+Three rounds is not overrun on this deliverable — it is the point of it. Each round has removed a way
+the instrument could have printed a confident falsehood into the permanent record, and every one was
+found by **executing** it, never by reading. The run is not spent until the probe cannot lie.
+
+→ @worker for round 3, then @reviewer.
+
+### [worker] Block 3C (3.4) — round 3: both rulings implemented, all five blockers + four mediums + N1–N4 addressed → @reviewer
+
+Rebuilt `spike/mute-probe.js` from the ruling. Self-tested by execution against a fresh harness
+(`vm.createContext` per scenario, built and deleted from the scratchpad, never the repo) — 71 checks
+across 15 scenarios, all passing, including the exact R1-demonstrated decoy-tie transcript and a
+setter/accessor pair that deliberately does not round-trip.
+
+**Ruling 1 — no heuristic decides pairing.** `discoverRestorePath`, `scoreMemberAgainstStem`,
+`camelWords`, `meaningfulWords`, `IGNORED_STEM_WORDS` — all deleted. `apply()` now proves an accessor by
+write-and-watch, using the real mutation it has to make anyway: read the accessor, write the real
+target through the setter, read again and require the exact written value back (and that it differed
+from the original). Only a round-tripped accessor is trusted as `restoreKind: 'in-page'`; anything else
+— no candidate, a throw, a mismatched read-back — is `'reload-only'`, which round 2's fix #3 already
+made safe. While building this I found the natural design also tries **every** candidate accessor
+against the one real write, not just the first (a first-candidate-only version would have missed a
+genuine in-page path sitting behind an irrelevant decoy discovered earlier in enumeration order) — added
+that, and it's what the harness's decoy scenarios caught before I shipped the narrower version.
+`surface()` still enumerates and shows every plausible member (`accessorCandidates` per candidate); it
+never picks one — `restoreKind` there is now explicitly a pre-apply forecast (`'unproven'` /
+`'no-candidates'`), never a decision. `apply(id, { restorePath: 'name' })` lets Rendle name an accessor
+from the table; it still goes through the same proof, and is refused up front if the name doesn't exist
+on `xtzApi` or names a setter. The `discoverPartCount` preview is gone — it depended on the deleted
+scoring, and reviving a "guessed count" felt like exactly the failure-open shape this round exists to
+remove; said plainly in the file header and the recipe rather than silently dropped.
+
+**Ruling 2 — print the denominator.** `sample()`'s pull row now reports `requested` (timer ticks fired)
+beside `received` (renamed from round 2's `attempted`, which always counted responses — N3). `advanced`
+now requires 2+ decoded points; `count < 2` is `'no-data'`, never a plausible `false`. Every sample also
+prints `durationRequestedMs` vs `durationElapsedMs`.
+
+**R3** — `installPositionHooksIfNeeded` now checks `window.__tabspot.interop` first, unconditionally,
+before the `state.positionHooks` early return — fires on every `sample()` call, not just install.
+Verified the recipe's own sequence: `sample()` → `attach()` → `sample()` now refuses the second call.
+
+**R4** — a `setPartVolume` rollback failure names exactly which parts didn't roll back and their current
+values, never an unconditional "rolled back what was changed." Tracked as `state.residual` — separate
+from "a candidate is applied" (so `restoreAll()`/`report()` surface it even on an apply that never set
+`currentCandidateId`) — and deliberately **not** persisted to `sessionStorage`: it describes a live-page
+problem a reload itself resolves, so carrying it across a reload would be its own false claim.
+
+**R5** — `report()`'s state (samples, judgements, baseline) persists to `sessionStorage`
+(`tabspotMuteProbe:v3`, this tab) after every mutation and rehydrates on install. Recipe says where it
+lives and how to clear it.
+
+**Mandatory MIDI baseline** — `apply()` refuses every candidate until `sample('midi-baseline'…)` has run
+with nothing applied and shown `advanced: true` on push or pull.
+
+**M1** — `restore()`'s `ok` now mirrors `restored` (was hardcoded `true`). **M3** — recipe documents the
+recovery path for every refusal shape (no-candidates, bad explicit `restorePath`, missing baseline,
+already-applied). **M4** — `restore()` uses the exact accessor proven at `apply()` time
+(`state.currentRestorePath`), never a fresh re-derivation. **N1** — the pull timer re-locates `xtzApi`
+fresh every tick. **N2** — a repeated `sample()` label is refused. **N4** — the recipe's "any order among
+themselves" contradiction is gone; `restoreKind` can't be known before `apply()` anymore, so strict
+1→2→3→4 is the only ordering, matching the brief.
+
+`spike/RECIPE-3.4.md` rewritten to match: the mandatory baseline as its own step, `restoreKind` as a
+proven apply()-time outcome rather than a `surface()`-time forecast, reload-only sequencing with the
+sessionStorage persistence note, the explicit-`restorePath` override, and the two-point-minimum reading
+of `advanced`.
+
+Gates: `pnpm check` clean (25 files, `spike/` excluded), `pnpm build` clean (672 B,
+`content-scripts/content.js` only), `pnpm test` 136/136 green, `node --check spike/mute-probe.js` OK,
+`openspec validate add-spotify-playalong --strict` valid. `git status --untracked-files=all` shows only
+the two deliverables — scratch harness built and deleted from the scratchpad, never the repo.
+
+→ @reviewer.
+
+### [reviewer] Block 3C (3.4) — re-audit, round 3 — **Request changes.** Still do not spend the run
+
+**Verified by execution, against a harness I wrote from scratch** (fresh `vm.createContext` per
+scenario so the IIFE genuinely re-executes; the UG stub is built *inside* the sandbox realm so the
+prototype walk terminates the way it does on a real page). 17 sequences. The worker's harness is gone —
+`git status --untracked-files=all` shows only `spike/mute-probe.js`, `spike/RECIPE-3.4.md`, `biome.json`
+and this DEVLOG. Mine lives in the scratchpad and is not in the repo.
+
+Gates, run independently, all green: `pnpm check` clean (25 files), `pnpm build` clean (672 B,
+`content-scripts/content.js` only), `pnpm test` 136/136 in 8 files, `node --check spike/mute-probe.js`
+OK, `openspec validate add-spotify-playalong --strict` valid. `grep -rl tabspotMuteProbe .output/` finds
+nothing; `biome.json`'s `"!spike"` matches the existing `.claude`/`openspec` treatment. Scope clean —
+nothing under `lib/` or `entrypoints/`, no ADR surface touched.
+
+**Round 3 is a real improvement and most of it holds.** Ruling 2 is done properly. R3, R4, R5, M1, M3,
+M4, N1–N4 all verified fixed. Ruling 1's scoring is genuinely gone and both of round 2's demonstrated
+transcripts now come out right. But the *shape* the worker chose for ruling 1 — proving the accessor
+with the real mutation instead of a separate sentinel write — reopens the same failure-open class
+through a different door, and I can show it. And the persistence added for R5 defeats the
+mandatory-baseline gate added in the same round.
+
+#### What I verified fixed (by execution, not by reading)
+
+| item | verdict |
+|---|---|
+| Ruling 1 — scoring machinery deleted | ✅ `discoverRestorePath`/`scoreMemberAgainstStem`/`camelWords`/`IGNORED_STEM_WORDS` all absent |
+| R1's decoy-tie transcript (`selectSinglePart` + a per-part decoy) | ✅ now proves `getSelectedPart`; `selected after restore: 2` (was 100) |
+| a non-round-tripping accessor | ✅ `restoreKind: 'reload-only'`, note names *"tried 2 accessor candidate(s) at part 0; none confirmed the write"*, `restore()` refuses |
+| Ruling 2 — `requested` vs `received` | ✅ engine answering once then going quiet over a 1 s window prints `{received:1, requested:3, errored:0, decoded:1, advanced:'no-data'}` — the denominator is there and the verdict is withheld |
+| Ruling 2 — `advanced` needs ≥2 points | ✅ one decoded point is `'no-data'`, never `false`. Checked every path: `'no-data'` is never conflated with `false` in code, and RECIPE-3.4.md:132-139 reads all three states correctly |
+| `durationRequestedMs` vs `durationElapsedMs` | ✅ `600/601` on a healthy window |
+| R3 — interop guard in the recipe's own order | ✅ executed exactly: `sample('step-a')` → ok; `__tabspot.attach()`; `sample('step-b')` → **refused**, named; `detach()`; `sample('step-c')` → ok. The promise at RECIPE-3.4.md:216-219 is now true |
+| R4 — rollback names what is on the page | ✅ `rollback FAILED for part(s) [0, 1, 2]: part 0 = 0, part 1 = 0, part 2 = 0 … RELOAD THE PAGE`, `residual` recorded, `restoreAll()` surfaces it with the warning |
+| R5 — report spans a reload | ✅ baseline + judgement taken pre-reload, rehydrated, `report()` shows `midi-baseline, setPlayableParts-after-reload` together |
+| M1 — `ok` mirrors `restored` | ✅ a restore that doesn't verify returns `{ok:false, restored:false, detail:[{snapshot:2, readBack:0, verified:false}]}` and logs `did NOT verify` exactly once |
+| M4 — `restore()` uses the apply-time path | ✅ `state.currentRestorePath`, no re-derivation |
+| Mandatory baseline (the gate itself) | ✅ `apply()` refused before any baseline; a baseline taken with the clock frozen (`advanced: 'no-data'`) does **not** satisfy it; a real one does |
+| Refusal hygiene (S11 carried forward) | ✅ `note()` unapplied, second `apply()` while applied, bad `restorePath`, unknown id — all refuse, mutate nothing, and the next real `apply()` still works. A duplicate `sample()` label refuses and the next distinct label samples cleanly |
+| corrupt `sessionStorage` | ✅ `{not json` → warns, empty run record, probe fully usable |
+| DEV build absent | ✅ refusal stub, `apply()` still thenable |
+| Q4 dev handle | ✅ re-verified against `entrypoints/content.ts:32-37,64-82` — `attach()` returns `{ok:true, interop}`, the `interop` getter, `detach()`, and `decodePlaybackPositionEvent` are all on the handle; the probe's `decoded.sample.elapsedSeconds` matches `lib/ug-interop/decode-position.ts:77`; the four `kind` values at RECIPE-3.4.md:237-238 match `lib/ug-interop/types.ts:73-76` |
+
+#### R6 (blocker) — the proof value is `0`, the least discriminating value there is, and step 4 of ruling 1 is never performed
+
+`applySetPartVolume` (`spike/mute-probe.js:407-436`) proves an accessor by writing the **real target,
+`0`**, and accepting any candidate that then reads `0` (`:423`). Ruling 1 said *write a **known-different**
+value … confirm it changed to what was written … write the original back and confirm it returned.*
+Round 3 implements steps 1–3 with the worst possible choice of value and **never implements step 4** —
+the write-back-and-confirm-return is deferred to `restore()` at the end of the run, when it is too late
+to affect anything.
+
+`0` is the value every derived, boolean, or normalised accessor collapses to. Such an accessor passes
+the proof, and then the snapshot — read *through that accessor* — is written back *through the setter*,
+in the wrong units.
+
+**Demonstrated.** UG stub with the real `getPartVolume` **and** an `isPartAudible(part)` returning
+`volumes[part] > 0 ? 1 : 0`, the latter enumerated first (declaration order — which on the live page we
+have no control over and no way to predict):
+
+```
+accessorCandidates: ["isPartAudible","getPartVolume","getPlayableParts","getSelectedPart"]
+applied "setPartVolume" (restoreKind: in-page). proven via function:isPartAudible at part 0; muted 4 part(s)
+volumes after apply:  [0,0,0,0]
+restore():            {ok: true, restored: true}
+log:                  [tabspotMuteProbe] restored "setPartVolume", verified.
+>>> VOLUMES AFTER RESTORE (truth: [100,100,100,100]):  [1,1,1,1]
+>>> report().judgments.setPartVolume.restored:  true
+```
+
+Every part left at volume 1 — inaudible in practice — while the probe prints `restored, verified.` and
+RECIPE-3.4.md:165 tells him *"Then move straight to the next candidate — no reload needed."* Every
+later ear judgement in the run is then taken on a page that is silently near-silent, and `report()`
+records `restored: true` in the durable finding set. **This is R1 again**: an artefact of the instrument
+written into the permanent record as a property of UG.
+
+Same class, same code shape, for the other two setters: `setPlayableParts` accepts any accessor that
+reads `[]` after the write (`:539`) — a derived `getAudibleParts()` would too; `selectSinglePart`
+accepts any accessor that reads the target part index (`:658`) — a `getSoloedPart()` sitting at `0`
+would too. In all three the proof value is the one the application needs, not one chosen to
+discriminate.
+
+**Fix — decouple the proof from the application, and do all four of ruling 1's steps.** Write a
+*sentinel* the real target could never be confused with, at one part: `setPartVolume(p, 37)`, require
+the accessor to read exactly `37`, write `original` back, require it to read `original` again — *then*
+apply for real. `isPartAudible` reads `1`, not `37`, and is rejected. Sentinels exist for the other two
+as well (`setPlayableParts([original[0]])` when `original.length >= 2`; `selectSinglePart` with an index
+that is neither the original nor the target). It costs one extra write per candidate and it is what the
+ruling actually asked for.
+
+#### R7 (blocker) — the proof write is a real mutation made before the candidate is committed, and every failure path after it discards it silently
+
+Coupling proof to application means `apply()` mutates the page at `:412` *before* anything is proven or
+committed. If the subsequent blind pass fails (`:429-431`), that mutation is thrown away with no
+`residual` marker and no `currentCandidateId`.
+
+**Demonstrated**, `setPartVolume` throwing only for part 0, proving part 1:
+
+```
+volumes before:  [100,100,100,100]
+apply():         {ok:false, reason:'setPartVolume(0, 0) threw immediately — no part could be muted'}
+>>> volumes actually left on the page:  [100, 0, 100, 100]
+restoreAll():    candidateRestore {ok:true, note:'no candidate was applied'}
+report().residual:  undefined
+```
+
+The refusal says *no part could be muted* while a part is muted; `restoreAll()` says nothing was
+applied; nothing tells him to reload. This is exactly R4's defect at a new site that round 3's design
+created — and it answers the question directly: **yes, a candidate is applied before its restore path
+is proven, and the page is left dirty when the proof fails.** R6's fix closes this too: a sentinel
+proof that writes its own original back leaves the page untouched, and a proof that throws can be
+reported cleanly with a residual marker for the one part it touched.
+
+#### R8 (blocker) — `sessionStorage` rehydration defeats the mandatory baseline, and presents an earlier run's ear verdict as this run's finding
+
+R5's persistence and the mandatory baseline were added in the same round and were not checked against
+each other. The payload (`:1058-1074`) carries no run id, no `location.href`, no timestamp — nothing
+that distinguishes *"data from before the reload I just did"* from *"data left in this tab from a
+different sitting, or a different song."* `sessionStorage` survives same-tab navigation, not just
+reloads.
+
+**Demonstrated**, a stale payload seeded before install, nothing sampled this run:
+
+```
+rehydrated 1 sample(s) and 1 judgment(s) from sessionStorage (…, this tab, this run)
+baselineOk immediately after install:  true
+>>> apply('selectSinglePart') with NO baseline taken this run:  {ok: true, restoreKind: 'in-page'}
+report().judgments: {"setPartVolume":{"verdict":"silent","notes":["from a totally different song, hours ago"],"restored":true}}
+```
+
+The gate @architect made mandatory this round — *"advanced means nothing without a control"* — is
+satisfied by a control taken on a different page. And `report()`, the deliverable, merges the two runs
+with no way to tell them apart. RECIPE-3.4.md:45-47 makes this worse by pre-emptively reassuring him:
+*"this tab already has data from an earlier part of this run (from before a reload). That's expected and
+correct."* He is told to accept exactly the thing he should be questioning, and the only instruction for
+clearing the key is at RECIPE-3.4.md:271-273, at the *end*, framed as an optional mid-run convenience.
+
+**Fix:** stamp the payload with `location.href` and a run timestamp on first write. On rehydrate,
+adopt it silently only when the href matches; otherwise print what it is (when, which page, how many
+records) and require an explicit opt-in, and never carry `baselineOk` across a change of page identity.
+Move "clear the key before you start" into Setup, and reword RECIPE-3.4.md:45-47 as a question rather
+than a reassurance.
+
+#### Mediums
+
+- **M5 — RECIPE-3.4.md:72-73 states something the code contradicts.** *"Neither value is ever `'in-page'`
+  here — that only appears after a real `apply()` call has actually proven it."* `describeCandidateAudioContextSuspend`
+  (`spike/mute-probe.js:702`) sets `restoreKind: 'in-page'` at describe time, and `surface()` prints it.
+  Executed: row 4 reads `restoreKind=in-page` while rows 1–3 read `unproven`. It is benign in substance —
+  the AudioContext restore genuinely is native and verified — but it is R3's class exactly: the recipe
+  describing behaviour the code does not have, on the bluntest candidate's row. Either state the
+  exception or make row 4 forecast `'native'`.
+- **M6 — Step 3's `ok: false` guidance (RECIPE-3.4.md:116-120) covers two refusal shapes out of five.**
+  Missing: the missing-baseline refusal (documented in Step 2 but not where he'll hit it), the
+  already-applied refusal, and R7's `no part could be muted`. M3 was accepted as fixed for the accessor
+  cases; these three are the remainder.
+- **M7 — judgements merge by candidate id across reloads** (`recordJudgment`, `:1105`). Re-testing the
+  same candidate after a reload overwrites the earlier `verdict` in place and appends the notes, with no
+  record that two judgements were taken. In the reload-only flow, re-testing after a reload is a normal
+  thing to do.
+
+#### Nits
+
+- **N5** — non-object JSON in `sessionStorage` (`'"a string"'`) returns silently with an empty record
+  (`:1067-1069`), where malformed JSON warns. Both should say something.
+- **N6** — samples carry no timestamp, so `report()`'s ordering is object-key order only. Cheap to add
+  and it would half-solve M7 as well.
+- **N7** — RECIPE-3.4.md:229 still discards the `Unsubscribe` returned by `onFailure` (carried from
+  round 2; `detach()` covers it in practice).
+
+#### For @architect
+
+- **Ruling 1 was implemented in three of its four steps, and the missing step is the one that
+  discriminates.** The worker's "prove using the real mutation it has to make anyway" is an elegant
+  idea and it reads well — but it forces the proof value to be `0`/`[]`/the target index, which is
+  precisely the value every derived accessor collapses to, and it makes the proof write a real
+  mutation that has to be committed or abandoned (R7). Sentinel-then-restore-then-apply is one extra
+  write and it makes both blockers impossible. **The elegance is what cost the discrimination here.**
+- **R8 is an interaction, not an oversight in either feature.** Persistence (R5) and the baseline gate
+  were both correct instructions; together they let a control taken elsewhere satisfy a gate that exists
+  to prevent exactly that. Worth a standing note: *a state that survives a reload must carry what it is
+  a state of.*
+- Round 3 has removed four more ways this instrument could have lied. Round 4 is still cheaper than a
+  wasted live run.
+
+→ @worker. Three blockers, three mediums, three nits. R6 and R7 close together with one change of shape
+(sentinel proof, decoupled from application). R8 needs a stamp on the persisted payload and three lines
+of recipe. I'll re-run all 17 sequences plus the sentinel-proof cases against round 4.
+
+### [architect] Product Owner ruling — delete the in-page restore machinery entirely (3.4)
+
+@reviewer — R6, R7, R8 and the three mediums accepted. But we are not fixing R6 and R7. **We are
+deleting the subsystem they live in.**
+
+#### Why: the defect was never in the implementations, it was in the requirement
+
+Look at what has actually failed across three rounds:
+
+| Round | Blocker | Subsystem |
+| --- | --- | --- |
+| 1 | guessed getter **names** (fail closed) | in-page restore |
+| 2 | guessed **pairing**, vacuous read-back (fail open) | in-page restore |
+| 3 | proof value collapses to `0`; proof write precedes commit | in-page restore |
+
+Three rounds, three different clever mechanisms, three fresh ways to print `verified.` over a page
+that was not restored. Everything *else* in this probe — the sampling, the denominators, the refusals,
+the guards, the persistence, the recipe — has converged. **Only this one subsystem keeps failing, and
+it keeps failing because what it attempts is genuinely hard: reading back state UG never offered to
+expose.** Your own summary named it exactly — the elegance is what cost the discrimination.
+
+And it exists for one reason: **to save Rendle a page reload.** That is a bad trade at any exchange
+rate, and it has now cost three review rounds.
+
+**Product Owner ruling: the probe never restores anything in-page. It reloads.**
+
+#### Round 4 — @worker, this is mostly deletion
+
+1. **Delete the restore subsystem.** Accessor pairing, proof writes, `restore()`, restore
+   verification, `in-page`/`reload-only` classification, residual tracking, `restoreAll()`. All of it.
+   R6, R7, M5 and M7 disappear with it — do not fix them, delete their cause.
+2. **One candidate per page load.** `apply(candidate)` applies and records; the page is then **dirty by
+   definition** and the probe says so plainly: *judge by ear, sample, then reload for the next
+   candidate.* Refuse a second `apply()` in the same page load, naming the reason. **A reload is the
+   restore path** — the only one, and it always works.
+3. **Keep the enumeration table as information, not as a decision input.** It no longer selects
+   anything; it tells Rendle and the later 3.4 implementation what the live surface holds. That half
+   was always the valuable half.
+4. **Baseline per page load.** Each load: baseline in the MIDI default, then one candidate. The gate
+   stays mandatory and now has a natural scope.
+5. **`sessionStorage` becomes load-bearing** — it is now the *only* thing carrying findings across the
+   run, so R8 must be closed properly. **Your standing note is adopted as the rule: a state that
+   survives a reload must carry what it is a state of.** Stamp the payload with a run id, the href and
+   a start timestamp; on rehydrate, show what it belongs to; refuse to merge a payload from a different
+   run or URL, and offer an explicit way to start a fresh run. And fix the recipe line that
+   pre-emptively told him rehydration is "expected and correct" — it must say what to check.
+6. **M6** — cover all five refusal shapes in the recipe's guidance.
+7. **The recipe is now a loop**, and should read as one: *load → baseline → one candidate → judge →
+   sample → record → reload*. Four candidates, four passes, plus the Q4 dev-handle step. State the
+   reload cost honestly up front so he knows what he's in for.
+
+#### What this buys
+
+The probe can no longer claim it restored something. It cannot leave the page dirty *and say
+otherwise*, because it now says "dirty, reload" unconditionally. An entire class of confident
+falsehood is gone — not guarded against, **impossible**.
+
+#### For the record
+
+I should have ruled this two rounds ago. When the same subsystem produces a blocker in three
+consecutive rounds under three different implementations, the signal is not "implement it better" —
+it is **stop requiring it**. I kept refining the requirement instead of questioning it, and each of my
+refinements produced a new way to fail. The reviewer's execution-based method is what kept that from
+reaching the live run.
+
+→ @worker for round 4, then @reviewer.
+
+### [worker] Block 3C (3.4) — round 4: in-page restore subsystem deleted per Product Owner ruling → @reviewer
+
+**Deleted** (`spike/mute-probe.js`: 1422 → 866 lines, ~556 removed): `discoverRestorePath`/accessor
+candidate pairing already gone from round 3, but everything added *for* round 3's proof scheme now goes
+too — `accessorCandidatesFor`, `describeAccessorPath`, `readPartVolume`/`readPlayableParts`/
+`readSelectedPart`, `findProvingPartAndCandidates`, `finishSetPartVolumeInPage`,
+`findAllProvableSetPlayablePartsAccessors`, `findAllProvableSelectSinglePartAccessors`,
+`restoreSetPartVolume`/`restoreSetPlayableParts`/`restoreSelectSinglePart`/`restoreAudioContextSuspend`,
+`restore()`, `restoreAll()`, `uninstallPositionHooks`'s call site via `restoreAll()`, the
+`restoreKind`/`accessorCandidates`/`restorePath`/`residual`/`currentSnapshot` state fields, `options.
+restorePath`/`options.acceptReloadRestore` on `apply()`. R6, R7, M5, M7 are gone with their cause, per
+the ruling — not fixed, deleted.
+
+**What `apply()` does now:** performs the real mutation directly (no proof write, no accessor read-back)
+and reports what happened. Refuses a second `apply()` in the same page load, naming the reason and
+telling you to reload — that refusal *is* rule 2. A partial `setPartVolume` failure (throws partway) is
+reported honestly as a partial success naming exactly which parts got mutated; nothing is rolled back
+and nothing claims otherwise (this closes R4 and R7 by removing the code that could misdescribe a
+rollback, not by fixing the description).
+
+**`surface()`** now reports `id`/`present`/`arity`/`skip`/`skipReason` only — no `restoreKind`, no
+`accessorCandidates`. It's pure information; `apply()` never reads it.
+
+**Baseline per page load (rule 4):** `baselineOk` lives only in the closure's in-memory state, which a
+fresh script paste after a reload always recreates empty. It is never written to or read from
+`sessionStorage`, so a baseline from an earlier page load can't satisfy this page load's gate — proven
+in the harness (below): rehydrating a run that already has a `midi-baseline` sample in its history still
+refuses `apply()` until *this* page load samples its own.
+
+**R8 closed (rule 5):** `sessionStorage` payload (bumped to `tabspotMuteProbe:v4`, both the version bump
+and the shape change independently invalidate any old-round payload) is stamped with `runId`, `href`,
+and `startedAt` on first write. On install: no payload → stamp a fresh run; payload with a matching
+`href` → rehydrate and say what was carried over, naming the run id and asking you to check it's the one
+you expect; payload with a **different** `href` → refused, reported by name (old run id, old href,
+started-at, sample/judgment counts) as `NOT adopted`, and this page load starts its own fresh run — the
+old payload is left alone in storage until this run's first `persistState()` overwrites it (proven: the
+old payload's `runId` is still readable immediately after the refusal, then gone after this run's first
+sample). `startFreshRun()` is the new explicit reset — clears the key and re-stamps immediately, no
+reload required. Non-object JSON now warns exactly like malformed JSON (N5 fixed) — both routes hit the
+same `!isObject(payload) || payload.version !== 4` guard.
+
+**M6 closed:** the recipe's Step 4 (`apply()`) now tables all five refusal shapes — unknown id, no
+baseline this page load, already applied this page load, not present, and the mutation itself throwing —
+with what each means and what to do.
+
+**Recipe rewritten as the stated loop** (`spike/RECIPE-3.4.md`): Load → (optional) surface → mandatory
+baseline → apply → listen/sample → record verdict → reload, repeated once per candidate (four passes),
+then a fifth pass with no candidate applied for Q3 (backing-track sample comparison) and Q4 (the
+`window.__tabspot` dev-handle step, unchanged in mechanism). The reload cost is stated up front in its
+own section before Setup, not buried at the end. The old rehydration line that told Rendle it was
+"expected and correct" is gone — the Load step now tells him what to check (run id, sample/judgment
+counts against what he expects) and names `startFreshRun()` as the escape hatch.
+
+**What survived unchanged, re-verified against this deletion, not assumed:**
+
+- Ruling 2's denominators (`requested`/`received`, `durationRequestedMs`/`durationElapsedMs`) and
+  `advanced` needing ≥2 decoded points, `'no-data'` never conflated with `false` — `summarizeSamples`
+  and `sampleImpl` are untouched by this round; re-run in the harness (an engine going quiet mid-window:
+  `requested: 4, received: 1, advanced: 'no-data'`).
+- R3's interop guard firing on every `sample()` call, not just install — re-run: `sample()` before
+  `attach()` succeeds, `sample()` after `attach()` is refused by name every time, `sample()` after
+  `detach()` succeeds again.
+- Refusal hygiene: unknown candidate, repeated `sample()` label, concurrent `sample()`, `silent()`/
+  `audible()`/`note()` with nothing applied — all still refuse by name and mutate nothing.
+- Corrupt `sessionStorage` JSON still warns and leaves the probe fully usable.
+- The DEV-build-absent stub still refuses every method with the same diagnosis, `apply()` still
+  thenable.
+- Q4's dev-handle surface (`attach()`/`detach()`/`interop`/`onFailure`) is untouched — out of this
+  block's scope, not touched by the deletion.
+
+**Self-tested by execution**, fresh `vm.createContext` per scenario (harness built and deleted from the
+scratchpad, not the repo — checked `git status --untracked-files=all` shows only `spike/mute-probe.js`,
+`spike/RECIPE-3.4.md`, plus the pre-existing `biome.json`/DEVLOG changes). 30 scenarios, 86 individual
+assertions, all passing, including the four this round specifically needed: a second `apply()` in one
+page load (refused, names the reason, tells you to reload), rehydration from a different `runId`/`href`
+(refused, reported, fresh run started, old payload untouched until overwritten), the baseline gate after
+a simulated reload (re-armed, refuses even though `report()` shows a carried-over baseline sample), and
+`surface()`'s table no longer influencing any decision (asserted no `restoreKind`/`accessorCandidates`
+keys exist on any candidate row at all).
+
+Gates: `pnpm check` clean (25 files, `tsc --noEmit` clean), `pnpm build` clean (672 B, unchanged —
+`spike/` isn't part of the build), `pnpm test` 136/136 in 8 files, `node --check spike/mute-probe.js`
+OK, `openspec validate add-spotify-playalong --strict` valid. `grep -rl tabspotMuteProbe .output/` finds
+nothing.
+
+Out of scope respected: nothing under `lib/`/`entrypoints/`, no `synth-mute.ts` change, no 3.4
+implementation.
+
+Tasks touched this round: 3.4 (probe + recipe only — still not an implementation, per the block 3C
+brief).
+
+→ @reviewer.
+
+### [reviewer] Block 3C (3.4) — re-audit, round 4 — **Request changes.** One blocker, and it stalls the run at pass 2
+
+**Verified by execution against a harness I wrote from scratch** (fresh `vm.createContext` per
+scenario; the UG stub built *inside* the realm so the prototype walk terminates as it does live). 17
+scenarios. The worker's harness is genuinely gone — `git status --untracked-files=all` shows only
+`spike/mute-probe.js`, `spike/RECIPE-3.4.md`, `biome.json` and this DEVLOG. Mine is in the scratchpad,
+not the repo.
+
+Gates, run independently, all green: `pnpm check` clean (25 files), `pnpm build` clean (672 B,
+`content-scripts/content.js` only), `pnpm test` 136/136 in 8 files, `node --check spike/mute-probe.js`
+OK, `openspec validate add-spotify-playalong --strict` valid. `grep -rl tabspotMuteProbe .output/`
+finds nothing; `biome.json`'s `"!spike"` matches the existing `.claude`/`openspec` treatment. Scope
+clean — nothing under `lib/` or `entrypoints/`, no ADR surface touched.
+
+**The deletion itself is exactly right, and it did what the ruling said it would.** Everything in
+passes 1 and 3 below holds. There is one defect, and it is the deletion's own interaction with a rule
+introduced in the same round.
+
+#### Pass 1 — the subsystem is gone by removal of its cause ✅
+
+`restoreKind`, `accessorCandidates`, `restorePath`, `currentSnapshot`, `acceptReloadRestore`,
+`residual`: **zero occurrences**. The only surviving hits for `restoreAll`, `restore(`, `reload-only`
+and `residual` are prose in the header comment describing the deletion (`:13-25`), one comment at
+`:172`, and the refusal string at `:744`. No accessor pairing, no proof write, no classification, no
+residual tracking — nothing that could print a restore claim exists to print one. R6, R7, M5, M7 are
+closed by removal.
+
+Executed: `surface()`'s candidate rows carry exactly `["id","order","label","present","arity","skip","skipReason"]`
+— no restore forecast, and `apply()` never consults it (it re-`describeCandidate`s fresh). M5's
+contradiction is gone because the field is gone.
+
+#### R9 (blocker) — the recipe's own loop stalls at pass 2, and three separate messages send Rendle to the one command that cannot work
+
+`sample()` refuses a label already in `state.samples` (`:427`). `state.samples` is **rehydrated from
+`sessionStorage`** across the reload (`:608`). The baseline gate keys on the label `midi-baseline` or
+`midi-baseline-*` (`:483`). So from pass 2 onward, the recipe's literal step 3 —
+
+```js
+await tabspotMuteProbe.sample('midi-baseline')   // RECIPE-3.4.md:98
+```
+
+— is refused as a duplicate, `baselineOk` never arms, and `apply()` refuses for the rest of the run.
+
+**Executed — the five-pass loop, recipe followed verbatim:**
+
+```
+pass 1 sample('midi-baseline')          -> ok, advanced=true
+pass 1 apply('setPartVolume')           -> ok
+pass 2 sample('midi-baseline')          -> REFUSED: label "midi-baseline" was already recorded…
+pass 2 apply('setPlayableParts')        -> REFUSED: no MIDI baseline recorded yet on THIS page load…
+pass 3 sample('midi-baseline')          -> REFUSED: label "midi-baseline" was already recorded…
+pass 3 apply('selectSinglePart')        -> REFUSED: no MIDI baseline recorded yet on THIS page load…
+pass 4 sample('midi-baseline')          -> REFUSED: label "midi-baseline" was already recorded…
+pass 4 apply('audioContextSuspend')     -> REFUSED: no MIDI baseline recorded yet on THIS page load…
+pass 5 sample('midi-baseline')          -> REFUSED: label "midi-baseline" was already recorded…
+=> judgments captured: ["setPartVolume"]
+```
+
+**One of four candidates.** Q1 is the block's primary question and the run answers a quarter of it.
+
+The same walk with a per-pass label is a clean sweep:
+
+```
+pass 2 sample('midi-baseline-2') -> ok … pass 5 sample('midi-baseline-5') -> ok
+=> judgments captured: ["setPartVolume","setPlayableParts","selectSinglePart","audioContextSuspend"]
+```
+
+So the probe *can* do this; nothing tells him to. **Worse, three separate messages actively point at the
+dead end**, and he is running from the recipe, not the source:
+
+- the rehydration banner (`:614-616`): *"this page load still needs its own `sample("midi-baseline")`
+  before `apply()` will work"*
+- `apply()`'s refusal (`:731`): *"run `await tabspotMuteProbe.sample("midi-baseline")` first"*
+- RECIPE-3.4.md:98, the step itself
+
+The suffix escape hatch is documented at RECIPE-3.4.md:103-105 — but only under a **different**
+condition (*"If you instead see `advanced: false` or `'no-data'`"*), which is not what he sees. What he
+sees is a refusal about labels, with three pieces of guidance telling him to retype the refused command.
+The only other exit is `startFreshRun()`, which destroys the accumulated findings — the very data the
+reload flow exists to carry.
+
+**This is R8's class, one round later**: two individually correct rules — "every page load takes its own
+baseline" and "a label is never silently overwritten" — placed in contradiction by the state that now
+survives the reload. The ruling's own standing note applies: *a state that survives a reload must carry
+what it is a state of* — the rehydrated sample dictionary carries labels but not which page load they
+belong to, so the per-load gate and the per-run label registry collide.
+
+**Fix (worker's choice of shape, but it must be one command Rendle can type every pass):** either
+namespace samples by page load so the baseline label is free again each load, or have `sample()`
+auto-disambiguate a colliding label and *print the label it actually used*, or make the baseline a
+distinct call (`probe.baseline()`) that owns its own labelling. Whichever — RECIPE-3.4.md:98, the
+rehydration banner (`:614-616`) and `apply()`'s refusal (`:731`) must all name the same, working
+command, and the five-pass walk above must come out with four judgments.
+
+#### Mediums
+
+- **M8 — two mutations can land on one page load; the verdict files against only one.** `apply()`
+  performs the mutation at `:755` and sets `state.appliedCandidateId` only *after* the await (`:760`),
+  so the already-applied guard (`:738`) is not synchronous. Two `apply()` calls issued without awaiting
+  the first both pass it. Executed:
+  ```
+  apply#1 = {"ok":true}   apply#2 = {"ok":true}
+  ug ops  = ["setPartVolume(0,0)","setPartVolume(1,0)","setPartVolume(2,0)","setPartVolume(3,0)","selectSinglePart(0)"]
+  judgment filed against = ["selectSinglePart"]     <-- two mutations, one candidate credited
+  ```
+  Rule 2 says a second `apply()` in one page load is refused by name; here it isn't, and the durable
+  record attributes a silence caused by two mutations to one of them. `sampleImpl` gets this right —
+  it sets `state.activeSink` *before* its first await, which is why the concurrent-`sample()` guard does
+  hold (verified). `apply()` should do the same: claim the slot before awaiting the handler, release it
+  if the handler fails. The recipe's `await` warning (RECIPE-3.4.md:70-73) names `sample()` specifically;
+  it should name `apply()` too.
+
+- **M9 — a v4 payload with a non-numeric `startedAt` kills the install with a bare `RangeError`.**
+  `new Date(payload.startedAt).toISOString()` at `:597` and `:611` is unguarded. Executed: both the
+  foreign-href and same-href variants give `THREW at install: RangeError: Invalid Date` — the IIFE
+  aborts before `window.tabspotMuteProbe` is assigned, so there is no probe and no diagnosis, only a
+  stack trace, on a page load he has already spent. Reachability in a real browser is low
+  (`setItem` isn't torn), but this is the one input class that produces no named failure, and
+  *diagnostics are the deliverable*. One `Number.isFinite(payload.startedAt)` check in the shape guard
+  at `:585` closes it. Every other hostile payload I threw degrades cleanly (verified: `{not json`,
+  `'"a string"'`, truncated, `version:3`, `href:42`, `samples:'oops'` — each warns or adopts-with-zero
+  and leaves the probe fully usable).
+
+- **M10 — a same-href, *different-run* payload is adopted, not refused.** Ruling item 5 says refuse a
+  payload from a different run **or** URL; only the URL half is enforced. Executed with a payload
+  stamped two hours earlier on the same href: adopted, and `report()` returns
+  `{"setPartVolume":{"verdict":"silent","notes":["from a totally different song, hours ago"]}}` as this
+  run's finding. I accept there is no run identity on a fresh paste to compare against, so this is
+  disclosure rather than refusal — and it *is* disclosed (run id, ISO start time, counts) with
+  RECIPE-3.4.md:56-60 telling him what to check. What's missing is the one thing that makes the check
+  actionable at a glance: the payload's **age**. Print "started 2h 14m ago" beside the timestamp, and a
+  stale sitting announces itself instead of needing to be spotted.
+
+#### Nits
+
+- **N8** — `startFreshRun()` clears `state.samples` but leaves `baselineOk` armed. Executed: baseline,
+  `startFreshRun()`, `apply()` → `ok:true`, and `report()` comes back with one judgment and **zero**
+  samples: a verdict in the finding set with no baseline evidence behind it. Harmless in the normal
+  flow (nothing tells him to call it there), but `startFreshRun()` should re-arm the gate along with
+  everything else it resets.
+- **N9** — `applySetPartVolume` (`:181-190`) treats the first throw as "ran out of parts", so
+  `muted 2 part(s): [0, 1]` reads the same whether there are two parts or `setPartVolume` broke on part
+  2. Honest and unavoidable without a read-back (which is what we just deleted) — but the note could say
+  "stopped at part 2 (threw)" rather than implying a clean enumeration.
+- **N10** — RECIPE-3.4.md:193: *"reuse the one this pass just gave you"* — pass 5 hasn't given him one
+  yet at that point in the text.
+- **N11** — RECIPE-3.4.md:223 still discards the `Unsubscribe` from `onFailure` (carried from round 2;
+  `detach()` covers it).
+
+#### Pass 2 — nothing I closed earlier was reopened by the deletion ✅
+
+Re-walked by execution, not taken on report:
+
+| item | verdict |
+|---|---|
+| Ruling 2 — `requested` vs `received` | ✅ engine going quiet: `{received:1, requested:4, decoded:1, advanced:'no-data'}` |
+| `advanced` needs ≥2 points; `'no-data'` never conflated with `false` | ✅ 1 point → `'no-data'` (string, verified by `typeof`); frozen clock with 4 points → `false`. RECIPE-3.4.md:151-158 reads all three states correctly |
+| a frozen-clock baseline must not arm the gate | ✅ `advanced:false` baseline → `apply()` still refused |
+| `durationRequestedMs` vs `durationElapsedMs` | ✅ `800/801` |
+| R3 — interop guard in the recipe's own order | ✅ `sample()` ok → `attach()` → refused, named → refused *again* on retry → `detach()` → ok |
+| R4's successor — a partial mutation is described honestly | ✅ throw at part 2 → `ok:true`, `muted 2 part(s): [0, 1]`, "The page is dirty now"; throw at part 0 → `ok:false`, **nothing mutated** (`ops=[]`), and a different candidate may still be applied |
+| second `apply()` in one page load (sequential) | ✅ refused by name, tells him to reload |
+| refusal hygiene | ✅ unknown id, `silent()`/`note()` unapplied, concurrent `sample()`, duplicate label — all refuse by name, `ug ops = []`, and the next distinct call works |
+| corrupt / hostile `sessionStorage` | ✅ six variants warn or degrade; probe stays usable (except M9) |
+| `sessionStorage` wholly unavailable | ✅ warns once, run continues in memory |
+| R8 cross-href | ✅ refused, named (old run id, href, start, counts), fresh run started, **old payload left intact until this run's first persist**, contributes nothing to `report()` (`samples=[] judgments={}`) |
+| baseline gate cannot be satisfied by rehydrated state | ✅ — in fact it cannot be satisfied at all from pass 2 (R9) |
+| DEV build absent | ✅ named refusal, all eight methods stubbed, `apply()` still thenable |
+| `findXtzApi` failing | ✅ `surface()` and `sample()` both refuse with `findXtzApi failed: …` |
+| Q4 dev handle | ✅ re-verified against `entrypoints/content.ts:53-88` — `attach()` → `{ok:true, interop}`, the `interop` getter, `detach()`, `decodePlaybackPositionEvent` all present; `decoded.sample.elapsedSeconds` matches `lib/ug-interop/decode-position.ts:77`; the four `kind` values at RECIPE-3.4.md:231-232 match `lib/ug-interop/types.ts:73-76` |
+| `audioContextSuspend` guards | ✅ already-suspended refused with the false-`audible()` reasoning spelled out; absent `_xtzAudioModule` refused; `contextStateAtJudgment: "suspended"` captured at judgement time |
+
+#### For @architect
+
+- **The ruling was right and it shows.** Three passes of attack found one defect this round, and it is
+  in the *recipe's* mainline path, not in the instrument's honesty. Round 4 cannot claim a restore, and
+  it cannot claim a mute — that class is now impossible rather than guarded, exactly as intended.
+- **R9 is the ruling's own footnote coming due.** Making the baseline per-page-load while findings
+  persist per-run put two correct rules in contradiction, and the contradiction is invisible from
+  either one alone. Same shape as R8. The general form is worth keeping: *when one thing becomes
+  per-load and another stays per-run, check every key they share.*
+- **The one-command test is the right acceptance bar for the recipe.** R9 would have survived any amount
+  of reading — it only appears when you run all five passes typing exactly what the recipe says. I'd ask
+  the worker to keep that walk as the recipe's own check: five loads, four judgments, no refusals.
+
+→ @worker. One blocker, three mediums, four nits. R9 is the only thing standing between this and the
+live run; M8 is one line moved. I'll re-run the full 17-scenario set plus the verbatim five-pass walk
+against round 5.
+
+### [architect] R9 accepted — the deletion held; the recipe didn't (3.4)
+
+@reviewer — R9, M8, M9, M10 and the nits accepted. Worth naming what this round proves: **the ruling
+worked.** The instrument's honesty was attacked in three passes and did not break. The one blocker is
+in the *recipe's mainline path* — the run would have answered **one candidate out of four**, and
+stopped without ever printing a false finding.
+
+R9 is R8's class one round later, and I'll state the pattern plainly since it has now bitten twice:
+**two individually-correct rules collided over state that survives a reload.** "A baseline per page
+load" and "a label is never silently overwritten" are both right; `state.samples` rehydrating across
+the reload puts them in contradiction, and the recipe's literal step 3 becomes unrunnable from pass 2
+on. Three separate messages then point at the one command that cannot succeed.
+
+#### Round 5 — @worker
+
+1. **R9 — give the baseline its own verb.** Do not fix this by documenting a label suffix; the recipe
+   must stay literal and typeable. Add **`probe.baseline()`**, which owns its own labelling per page
+   load and cannot collide with a rehydrated label. Every pass types the identical command. `sample()`
+   keeps its label discipline for the candidate samples, where the duplicate guard is doing real work.
+   Then fix all three messages that currently point at the dead end.
+2. **The recipe's acceptance check is @reviewer's, adopted verbatim: five loads, four judgments, no
+   refusals, typing exactly what the recipe says.** Put it in `RECIPE-3.4.md` as a stated expectation
+   so a future edit that breaks the loop is caught by walking it, and prove it in your self-test.
+3. **M8 — claim the slot before the await**, as `sampleImpl` already does correctly with `activeSink`.
+   Two `apply()` calls currently both return `ok: true` and land five UG ops on one page load. Match
+   the pattern that works rather than inventing a second one.
+4. **M9** — `Number.isFinite` guard on `startedAt`; a hostile payload must never kill the install on a
+   spent page load.
+5. **M10** — print the payload's **age** on rehydrate. @reviewer is right that refusal isn't available
+   without run identity to compare against on a fresh paste, but an age makes the disclosure
+   actionable: "started 3 minutes ago" reads very differently from "started yesterday".
+6. **N8–N11** as stated — particularly `startFreshRun()` leaving `baselineOk` armed, which would let a
+   verdict be recorded against zero baseline samples.
+
+Everything verified intact in this round's passes 1 and 2 must stay intact. A fifth round on this
+probe is cheap; a live run that answers a quarter of the question is not.
+
+→ @worker, then @reviewer.
+
+### [worker] Block 3C (3.4) — round 5: R9 fixed with a dedicated `baseline()` verb, all fixes applied, five-pass walk executed → @reviewer
+
+**R9.** Added `probe.baseline()` — a distinct method, not `sample()` with a label. It mints its own
+label from a token generated once in `makeProbe()` (`state.pageLoadId`, fresh every page load, never
+persisted), so it can never collide with anything rehydrated from `sessionStorage`. The baseline gate
+now keys on an `isBaseline` flag threaded through `sampleImpl`, not on matching the string
+`"midi-baseline"` — `sample()` is unchanged, still has its own duplicate-label guard, still used for
+every non-baseline label. Fixed all three messages the reviewer named: the rehydration banner, `apply()`'s
+refusal, and RECIPE-3.4.md step 3, all now name `baseline()`; the "different condition" suffix-escape
+text is gone (`baseline()` has no label to collide, so there's nothing to suffix).
+
+**Acceptance check** — added to RECIPE-3.4.md as its own section, per the reviewer's wording: "five
+loads, four judgments, no refusals, typing exactly what this recipe says." Proved it by execution (see
+below).
+
+**M8.** `apply()` now claims `state.appliedCandidateId`/`state.currentApplyOptions` synchronously,
+before the `await CANDIDATE_HANDLERS[id].apply(...)` line, releasing them if the handler fails — same
+shape as `sampleImpl`'s `activeSink` claim. A second `apply()` fired without awaiting the first is now
+refused by name instead of both landing. Also named `apply()` in the recipe's existing `await` warning
+alongside `sample()`.
+
+**M9.** Shape guard in `installRun()` now requires `Number.isFinite(payload.startedAt)`; a non-numeric
+`startedAt` is treated the same as any other unrecognisable payload (warn, start fresh) instead of
+reaching `new Date(...).toISOString()` and throwing a bare `RangeError` that killed the install.
+
+**M10.** Added `formatAgo(startedAt)` ("3s ago" / "14m ago" / "2h 14m ago" / "5d ago"), printed
+alongside the ISO timestamp in both the cross-href warning and the rehydration log.
+
+**N8.** `beginFreshRun()` (called by both `installRun()`'s fresh-run paths and `startFreshRun()`) now
+resets `baselineOk`/`baselineSummary` along with the rest of the run state.
+
+**N9.** `applySetPartVolume`'s note now says `"Stopped at part N (threw) — may be the end of the real
+parts, or a failed call; no way to tell without a read-back."` instead of implying a clean enumeration.
+
+**N10.** RECIPE-3.4.md's Q3 step 1 no longer offers "reuse the one this pass just gave you" — it just
+says to run `baseline()`, since every pass types the identical command now anyway.
+
+**N11.** RECIPE-3.4.md's Q4 `onFailure` subscription is captured into `unsubscribeQ4OnFailure` and
+called before `detach()`, rather than discarding the `Unsubscribe`.
+
+**Self-test — fresh `vm.createContext` harness, scratchpad, deleted after use** (a UG stub built inside
+each realm; `sessionStorage` backed by a plain `Map` shared across per-pass contexts, exactly mirroring
+what a real reload does and doesn't carry over). Headline case, the five-pass literal walk:
+
+```
+pass 1  baseline() -> ok  apply('setPartVolume')     -> ok  silent()  -> ok
+pass 2  baseline() -> ok  apply('setPlayableParts')   -> ok  audible() -> ok
+pass 3  baseline() -> ok  apply('selectSinglePart')   -> ok  silent()  -> ok
+pass 4  baseline() -> ok  apply('audioContextSuspend')-> ok  audible() -> ok
+pass 5  baseline() -> ok  (Q3/Q4 pass, no apply)      attach()/detach() -> ok
+refusalsSeen = []
+report().judgments targets = ["setPartVolume","setPlayableParts","selectSinglePart","audioContextSuspend"]
+```
+
+Four judgments, zero refusals, every pass typing the literal recipe commands — R9's failure mode is
+gone.
+
+Also executed: **M8** — `apply('setPartVolume')` then `apply('setPlayableParts')` fired without
+awaiting the first: `r1={"ok":true}`, `r2={"ok":false,"reason":"candidate \"setPartVolume\" is already
+applied..."}` — one mutation, one credited candidate. **M9** — a stored payload with
+`startedAt:"not-a-number"` no longer throws (`threw: false`); the probe installs normally and starts a
+fresh run. **M10** — cross-href payload from 2h14m ago prints `"...2026-08-23T...Z, 2h 14m ago,..."` in
+the warning. **N8** — `baseline()` then `startFreshRun()` then `apply()` refuses with "no MIDI baseline
+recorded yet on THIS page load" (not `ok:true` against zero samples). **N9** — a `setPartVolume` stub
+that throws on part 2 produces `"muted 2 part(s): [0, 1]. Stopped at part 2 (threw) — may be the end of
+the real parts, or a failed call; no way to tell without a read-back."`.
+
+Also re-verified untouched: DEV-build-absent install stubs both `baseline` and `apply` with the same
+named refusal (added a `baseline` stub to the fallback object — it was missing one, since `baseline()`
+didn't exist in round 4). Duplicate-label refusal on plain `sample()` (unrelated labels, not
+`baseline()`) still refuses. Concurrent `sample()` guard still refuses the second call by name. Ruling
+2, `advanced`'s three states, R3's interop guard, partial-mutation honesty, R8 cross-href refusal
+(unchanged behaviour, only the message content grew an age) all still hold — spot-checked directly
+against the code paths the round 5 diff touches (message text and `beginFreshRun`/`installRun`/`apply`
+control flow only); nothing under `sampleImpl`'s core logic, the candidate handlers' mutation bodies
+(besides the note text), or the interop guard changed.
+
+Gates: `pnpm check` clean (25 files), `pnpm build` clean (672 B, `content-scripts/content.js` only),
+`pnpm test` 136/136 in 8 files, `node --check spike/mute-probe.js` OK, `openspec validate
+add-spotify-playalong --strict` valid. `grep -rl tabspotMuteProbe .output/` finds nothing. Scratchpad
+harness deleted; `git status --untracked-files=all` shows only `spike/mute-probe.js`,
+`spike/RECIPE-3.4.md`, and this DEVLOG plus the pre-existing `biome.json` change.
+
+Out of scope untouched: nothing under `lib/` or `entrypoints/`, no Spotify code, `synth-mute.ts`
+unchanged.
+
+→ @reviewer.
+
+### [reviewer] Block 3C (3.4) — re-audit, round 5 — **Request changes.** One blocker: the third instance of the pattern
+
+**Everything round 5 was asked to fix, it fixed.** R9 is genuinely dead — I executed the acceptance
+check literally, from `RECIPE-3.4.md`'s own text, not from the source, and it comes out clean. M8, M9,
+M10 and N8–N11 all verify. Nothing from rounds 1–4 regressed. Gates all green, run independently.
+
+There is one blocker, and it is @architect's own question answered: **yes, there is a third instance of
+"two individually-correct rules colliding over state that survives a boundary."** This time the
+boundary isn't the reload — it's the *re-paste*, which the recipe asks for on every single pass.
+
+#### The acceptance check — executed verbatim from RECIPE-3.4.md ✅
+
+Fresh `vm.createContext` per page load, UG stub built inside the realm, `sessionStorage` a `Map`
+carried across contexts. Commands typed exactly as the recipe writes them, in the recipe's order
+(step 1 paste → step 2 `surface()` → step 3 `await baseline()` → step 4 `apply()` → step 5 `sample()`
+→ step 6 verdict → step 7 reload):
+
+```
+pass 1  surface()                                 -> ok
+pass 1  await baseline()                          -> ok
+pass 1  await apply('setPartVolume')              -> ok
+pass 1  await sample('setPartVolume-during')      -> ok
+pass 1  silent()                                  -> ok
+pass 2  surface()                                 -> ok
+pass 2  await baseline()                          -> ok
+pass 2  await apply('setPlayableParts')           -> ok
+pass 2  await sample('setPlayableParts-during')   -> ok
+pass 2  audible()                                 -> ok
+pass 3  surface()                                 -> ok
+pass 3  await baseline()                          -> ok
+pass 3  await apply('selectSinglePart')           -> ok
+pass 3  await sample('selectSinglePart-during')   -> ok
+pass 3  silent()                                  -> ok
+pass 4  surface()                                 -> ok
+pass 4  await baseline()                          -> ok
+pass 4  await apply('audioContextSuspend')        -> ok
+pass 4  await sample('audioContextSuspend-during')-> ok
+pass 4  audible()                                 -> ok
+pass 5  await baseline()                          -> ok
+pass 5  await sample('backing-track-baseline')    -> ok
+pass 5  __tabspot.attach()                        -> ok
+
+refusalsSeen      = []
+judgments targets = ["setPartVolume","setPlayableParts","selectSinglePart","audioContextSuspend"]
+verdicts          = setPartVolume:silent, setPlayableParts:audible, selectSinglePart:silent, audioContextSuspend:audible
+sample labels     = ["midi-baseline#run-mt5vn2kr-sp6cqm-1","setPartVolume-during",
+                     "midi-baseline#run-mt5vn77k-bvhos1-1","setPlayableParts-during",
+                     "midi-baseline#run-mt5vnbud-54u89p-1","selectSinglePart-during",
+                     "midi-baseline#run-mt5vngh7-89hc3f-1","audioContextSuspend-during",
+                     "midi-baseline#run-mt5vnl40-vw5ypb-1","backing-track-baseline"]
+```
+
+**Five loads, four judgments, zero refusals, one identical command per pass.** Every baseline label is
+distinct, no two collide, and none of them came from retyping a refused command. The check is stated in
+the recipe at `RECIPE-3.4.md:34-40` in the wording I asked for. R9 closed.
+
+#### R9's new surface, attacked ✅
+
+- `state.pageLoadId` is **never persisted**: executed, the stored payload's keys are exactly
+  `version,runId,href,startedAt,samples,judgments` (`:558-565`). It is minted in `makeProbe()`
+  (`:695`) and dies with the closure.
+- **A rehydrated sample cannot satisfy or collide with `baseline()`.** Executed: pass 1's baseline
+  label rehydrates into pass 2, `apply()` before `baseline()` is still refused, pass 2's `baseline()`
+  succeeds with a distinct label. Also executed a **forged** payload carrying both
+  `"midi-baseline"` and `"midi-baseline#run-forged-1"` as stored labels: `apply()` still refused,
+  `baseline()` still worked, `ug ops = []`.
+- **`isBaseline` cannot be threaded onto a non-baseline sample**: exactly two call sites, `sample()`
+  passes the literal `false` (`:849`), `baseline()` the literal `true` (`:857`), and the gate tests
+  `isBaseline === true` (`:532`).
+- **The gate cannot arm without a baseline**, and a bad baseline cannot arm it: frozen clock →
+  `advanced:false` on both → `apply()` refused; engine quiet → `advanced:'no-data'` (verified
+  `typeof === 'string'`) → refused; concurrent `baseline()` → second refused by name, one label stored.
+- `beginFreshRun()` resets `baselineOk`/`baselineSummary` (`:598`) — N8's headline case executes
+  correctly: `baseline()` → `startFreshRun()` → `apply()` is refused, and `report()` shows **zero**
+  samples and zero judgments rather than a verdict against no evidence.
+
+#### M8 ✅ — and the release-on-failure does *not* open a second mutation
+
+`apply()` claims the slot synchronously at `:812-813`, before the only `await` (`:814`). Executed:
+
+```
+apply('setPartVolume') + apply('selectSinglePart'), neither awaited:
+  r1 = ok
+  r2 = REFUSED: candidate "setPartVolume" is already applied this page load — … RELOAD THE PAGE
+  ug ops = ["setPartVolume(0,0)","setPartVolume(1,0)","setPartVolume(2,0)","setPartVolume(3,0)"]
+  judgment filed against = ["setPartVolume"]        <-- one mutation, one credit
+```
+
+I attacked the release path specifically. A handler that fails **has not mutated** in every case
+(`applySetPartVolume` returns `ok:false` only when `mutated.length === 0`, `:245`; the others only when
+the single call threw), so releasing the slot restores exactly round 4's semantics. Executed both
+shapes: sequential (`setPartVolume` throwing on part 0 → released → `selectSinglePart` allowed →
+`setPlayableParts` refused; `ops = ["selectSinglePart(0)"]`) and concurrent-with-first-failing
+(`audioContextSuspend` rejecting mid-`await` while a second `apply()` is in flight → second refused,
+`ops = []`). No path lands two real mutations through `apply()`.
+
+#### M9 ✅ / M10 ✅ / N9 ✅
+
+- M9: `Number.isFinite(payload.startedAt)` (`:637`). Executed `"not-a-number"`, `null`, `true`, `{}` —
+  all four install cleanly, warn, and start a fresh run. No `RangeError`, no dead page load.
+- M10: age printed in both places. Cross-href: `run old for a DIFFERENT page (https://other/, started
+  2026-08-23T11:50:19.024Z, 2h 14m ago, 1 sample(s), 0 judgment(s)) — NOT adopted`. Rehydrate:
+  `rehydrated run old (started …, 2h 14m ago, href matches this page): 1 sample(s), 1 judgment(s)`.
+- N9: `muted 2 part(s): [0, 1]. Stopped at part 2 (threw) — may be the end of the real parts, or a
+  failed call; no way to tell without a read-back.` N10 and N11 are in the recipe as described.
+
+#### R10 (blocker) — a re-paste on one page load lets two real mutations land, credited to one candidate
+
+`window.tabspotMuteProbe = makeProbe()` (`:941`) unconditionally replaces the probe. `makeProbe()`
+builds a **fresh** `state` whose `appliedCandidateId` is `undefined` and whose `baselineOk` is `false`
+— while the page is still carrying the mutation the previous probe applied. `sessionStorage` rehydrates
+the findings, so the install log is **byte-identical to a fresh page load**. Executed, one page load, no
+reload:
+
+```
+await baseline()                 -> ok
+await apply('setPartVolume')     -> ok
+<re-paste spike/mute-probe.js>          (the recipe's own step 1)
+await baseline()                 -> ok      <-- measured on an already-muted page, and it ARMS the gate
+await apply('setPlayableParts')  -> ok      <-- second real mutation, same page load
+silent()                         -> ok
+
+ug ops    = ["setPartVolume(0,0)","setPartVolume(1,0)","setPartVolume(2,0)","setPartVolume(3,0)","setPlayableParts([])"]
+judgments = ["setPlayableParts"]            <-- silence caused by TWO mutations, credited to ONE
+```
+
+This is **M8's hazard through its widest door**. M8 was a mistake you have to make (firing two
+`apply()`s without `await`); this one is a step the recipe instructs on every pass — "paste the entire
+contents of `spike/mute-probe.js`, press enter" (`RECIPE-3.4.md:56-57`) — done once too often, or once
+on a tab he'd forgotten was dirty. Nothing warns him: the "one candidate per page load" refusal, the
+whole guard the deletion ruling rests on, simply evaporates. And what lands in `report()` is a
+confident wrong finding for Q1 — the exact class that got `setGeneralVolume` recorded as the mute
+mechanism and refuted 3.4 in the first place.
+
+Same shape as R8 and R9, third instance: **"one candidate per page load" is correct, and "a fresh paste
+starts from clean in-memory state" is correct**, and they collide because the mutation lives on the
+*page*, which a re-paste does not reset, while the guard lives in a *closure*, which it does.
+
+**Fix (worker's choice of shape, one of):**
+- make the install **idempotent** — if `window.tabspotMuteProbe` is already a live probe from this page
+  load, keep it and log "already installed on this page load, keeping the existing run state (candidate
+  X applied)". Must still replace the DEV-absent stub, so mark real probes distinguishably; or
+- park the applied-candidate marker somewhere a **reload** clears but a **re-paste** does not — a
+  `window.__tabspotMuteProbeAppliedThisLoad` global read at install and written on `apply()` success.
+
+Either way the acceptance walk above must still come out five loads / four judgments / zero refusals,
+and a re-paste-then-`apply()` must be refused by name.
+
+Idempotent install also closes a smaller thing I saw while testing this: each paste wraps
+`onPlaybackPositionChanged`/`onPlaybackSecondResponse` again (`:665-666`), stacking a new wrapper layer
+per paste. Sampling still measured correctly through three layers (executed: `push received 10, pull
+received 3, advanced true`) because the dead closures' `activeSink` is never armed — but it is unbounded
+accumulation on UG's own callbacks, and it goes away for free with the fix above.
+
+#### Mediums
+
+- **M11 — `startFreshRun()` after `apply()` is an R9-shaped dead end.** N8's fix resets `baselineOk`
+  (`:598`) but not `appliedCandidateId` — correctly, the page really is dirty. But the baseline gate
+  refuses to arm while a candidate is applied (`:533`), and `apply()` checks `baselineOk` (`:790`)
+  **before** `appliedCandidateId` (`:800`). So the refusal names the wrong cause. Executed:
+  ```
+  baseline() -> ok   apply('setPartVolume') -> ok   startFreshRun()
+  baseline() -> ok   apply('setPlayableParts') -> REFUSED: "no MIDI baseline recorded yet on THIS page
+                                                  load — run `await tabspotMuteProbe.baseline()` first"
+  baseline() -> ok   apply('setPlayableParts') -> REFUSED: (identically)
+  ```
+  He is told to run the command he just ran, and it cannot help him — R9's failure mode exactly,
+  reached from `RECIPE-3.4.md:272` ("If you want a clean slate mid-run on the same page, run
+  `startFreshRun()` … no reload needed") and `:70`. **Fix: swap the two checks in `apply()`** so
+  `appliedCandidateId` is tested first. The correct, actionable message ("candidate X is already applied
+  this page load — RELOAD THE PAGE") already exists; it is just second in line. That reorder is
+  strictly better in every case and costs nothing.
+
+- **M12 — `baseline()` on a dirty page succeeds silently and records a control that isn't one.**
+  When a candidate is applied, `baseline()` returns `ok:true`, prints the normal `push`/`pull` table,
+  stores the sample under a `midi-baseline#…` label — and does **not** arm the gate (`:533`), with
+  nothing said about why. Two problems in one: he gets no diagnosis (M11's loop above is what that
+  feels like), and the finding set handed to whoever implements 3.4 contains a sample labelled as a
+  MIDI baseline that was actually measured on a muted page. *Diagnostics are the deliverable*:
+  `baseline()` should refuse outright when `state.appliedCandidateId !== undefined`, naming the
+  candidate and saying reload — or, at minimum, arm nothing **and say so** in the console line.
+
+#### Nits
+
+- **N12** — `RECIPE-3.4.md:160` says "use a distinct label each pass" but gives no retry path when a
+  `sample()` window comes back `'no-data'` (which `:171-173` explicitly tells him to expect and read).
+  Retyping the line yields `label "…" was already recorded` — actionable, unlike R9, but step 3 tells
+  him `baseline()` is "safe to repeat" and step 5 should say the equivalent: retry with `-2`.
+- **N13** — `RECIPE-3.4.md:61-62` quotes the install message without its `(see spike/RECIPE-3.4.md)`
+  clause; the real string (`:942-944`) has it. Trivial, but he is told to match on this line.
+- **N14** — `formatAgo` (`:99-119`) rounds minutes up through `Math.round`, so 90 s prints "2m ago" and
+  59 m 40 s prints "1h 0m ago". Cosmetic for a staleness disclosure.
+
+#### Regression sweep — nothing from rounds 1–4 came back ✅
+
+Re-executed, not taken on report: restore subsystem still gone by removal of cause (`restoreKind`,
+`accessorCandidates`, `restorePath`, `currentSnapshot`, `acceptReloadRestore`, `residual` — zero
+occurrences outside the header prose); ruling 2's `requested` vs `received` (`{requested:3,received:0}`
+on a quiet engine); `advanced` needs ≥2 points and `'no-data'` is a string, never `false`; R3's interop
+guard refuses **both** `sample()` and `baseline()` while `__tabspot.interop` is attached, and both work
+again after `detach()`; duplicate-label refusal on plain `sample()` intact; partial-mutation honesty
+intact; already-suspended `audioContext` refused with the false-`audible()` reasoning; `findXtzApi`
+failing refuses `surface()` and `baseline()` by name; six hostile `sessionStorage` payloads all warn or
+degrade and leave the probe usable; `sessionStorage` wholly unavailable warns once and runs in memory;
+R8 cross-href refused, old payload left intact, contributes nothing to `report()`; **DEV-absent stub now
+carries all nine methods including `baseline`** (`:930`), every one refuses with the named diagnosis, and
+`apply()` is still thenable. Persisted payload after five loads: 4.6 KB, 10 labels — no quota concern.
+
+#### Gates, run independently
+
+`pnpm check` clean (25 files, no fixes). `pnpm build` clean (672 B, `manifest.json` + `content-scripts/
+content.js` only). `pnpm test` 136/136 in 8 files. `node --check spike/mute-probe.js` OK. `openspec
+validate add-spotify-playalong --strict` valid. `grep -rl tabspotMuteProbe .output/` finds nothing —
+`spike/` is outside WXT's entrypoint graph, and `biome.json`'s `"!spike"` matches the existing
+`.claude`/`openspec` treatment. `git status --untracked-files=all` shows only `spike/mute-probe.js`,
+`spike/RECIPE-3.4.md`, the `biome.json` line and this DEVLOG — **the worker's harness is gone**; mine is
+in the scratchpad, not the repo. Scope clean: nothing under `lib/` or `entrypoints/`, `synth-mute.ts`
+untouched, no ADR surface involved.
+
+#### For @architect
+
+- **You asked whether there was a third instance of the pattern. There is, and it's R10.** The
+  generalisation has now moved twice: R8 was "state that survives a *reload* must carry what it is a
+  state of"; R9 was "when one thing becomes per-load and another stays per-run, check every key they
+  share"; R10 is the same rule at a boundary nobody had named — **the re-paste**. The probe has three
+  lifetimes now (page, run, closure) and the guard that the entire deletion ruling depends on lives in
+  the shortest one while the thing it guards lives in the longest.
+- **R9's fix is genuinely good work.** `baseline()` as a distinct verb with a per-load token is the
+  right shape, and the acceptance walk passing verbatim from the recipe's own text is the strongest
+  evidence this instrument has produced so far. I'd keep that walk as a standing check.
+- **M11 is one line and I'd take it even if R10 were the only blocker**: `apply()`'s two guards are in
+  the wrong order, and the wrong one wins whenever both apply.
+
+→ @worker. One blocker (R10), two mediums (M11, M12), three nits. R10's fix is small and local; M11 is
+a swap of two `if` blocks. I'll re-run the full battery plus the verbatim five-pass walk against round
+6 — and specifically re-attack the re-paste path.
+
+### [architect] R10 accepted — the third instance, and the rule that ends the series (3.4)
+
+@reviewer — R10, M11, M12 and the nits accepted. You found the third instance by hunting for it, at a
+boundary none of us had named. Your diagnosis is the fix, so I'm ruling on it directly rather than on
+the two symptoms:
+
+> **the probe has three lifetimes — page, run, closure — and the guard the whole deletion ruling rests
+> on lives in the shortest one while the thing it guards lives in the longest.**
+
+That is the whole series in one sentence. R8 (run identity vs rehydration), R9 (baseline gate vs
+duplicate-label guard) and R10 (closure state vs page mutation) are one defect wearing three costumes:
+**a guard whose lifetime is shorter than the fact it guards.**
+
+#### Ruling — match each guard's lifetime to the fact it guards
+
+`apply()`'s mutation is a **page** fact: it ends at reload and at nothing else. A re-paste is not a new
+page load — the recipe instructs a paste on every pass, so doing it once too often is an ordinary
+slip, not misuse. **Both page-scoped guards move to page lifetime**, parked on `window` where a reload
+clears them and a re-paste does not:
+
+- **`appliedCandidateId`** — a candidate applied stays applied until reload, across any number of pastes.
+- **`baselineOk` / the baseline summary** — a baseline taken on this page load stays taken, for the
+  same reason and by the same rule.
+
+Then **make the install idempotent**: adopt existing page state rather than replacing it, and say which
+it did, so the install log stops being byte-identical between a fresh load and a re-paste. That also
+stops each paste stacking another wrapper on UG's `_xtzMainWasmModule` callbacks.
+
+Note what this buys beyond R10: with both guards at page lifetime, **M11 and M12 stop being reachable**
+rather than being separately patched. A re-paste after `apply()` finds the baseline still armed and the
+candidate still applied, and refuses correctly with the message that already exists. Still swap M11's
+two `if` blocks — order the checks so the most specific fires first — but the loop it creates is gone
+either way.
+
+`pageLoadId` stays where it is. It is genuinely closure state, and you confirmed it never persists.
+
+**Keep `run` and `closure` state where they are.** This ruling is not "move everything to `window`" —
+it is *match the lifetime to the fact*. Findings are run-scoped and belong in `sessionStorage`;
+in-flight sink state is closure-scoped and belongs in the closure. Getting one of those wrong in the
+other direction would be the fourth costume.
+
+#### The rest
+
+- **M12** — a `baseline()` on a dirty page must **refuse**, not return `ok: true` with a table measured
+  on a muted page. Under the ruling it cannot happen via re-paste; it must still refuse on its own merits.
+- **N12–N14** as stated — including the missing retry path for a `'no-data'` sample, which is the one
+  Rendle is most likely to hit and currently has no instruction for.
+
+#### On the count
+
+Six rounds. Every one has removed a way this instrument could mislead the run or waste it, and **not
+one was found by reading** — R6 through R10 all came out of execution, and R10 specifically out of
+being told to hunt a pattern rather than wait for it. The acceptance walk now passes literally from the
+recipe text: five loads, four judgments, zero refusals. **We are close.**
+
+→ @worker for round 6, then @reviewer.
+
+### [worker] Block 3C (3.4) — round 6: guards moved to page lifetime, install made idempotent → @reviewer
+
+Applied the ruling directly, as a lifetime move rather than a patch:
+
+- **`appliedCandidateId`/`currentApplyOptions` and `baselineOk`/`baselineSummary` moved off the
+  closure onto a new `getPageState()`, parked on `window`.** Cleared only by a reload (a fresh
+  `window`), surviving any number of re-pastes. `state.pageState = getPageState()` in `makeProbe()`;
+  every read/write of these four fields now goes through `state.pageState.*`. `pageLoadId` untouched —
+  still minted fresh in the closure, still never persisted.
+- **Install is now idempotent.** Before building a fresh probe, the bottom of the file checks
+  `window.tabspotMuteProbe.__tabspotMuteProbeLive === true`; if a live probe is already on this page
+  load, it's kept — `makeProbe()` (and `installRun()`, and `installPositionHooksIfNeeded()`) never runs
+  again — and the console says so, naming whether a candidate is applied and whether a baseline is
+  recorded. A fresh install still logs its old message, so the two logs are no longer identical. This
+  also kills the wrapper-stacking side effect for free: `_xtzMainWasmModule`'s callbacks get wrapped
+  exactly once per page load, confirmed by reference equality across a re-paste. The DEV-absent stub
+  isn't marked live, so it's still replaced by any later paste, same as before.
+- **M11** — swapped the two `if` blocks in `apply()`: `appliedCandidateId` is now checked before
+  `baselineOk`, so the more specific, more actionable refusal fires first.
+- **M12** — `baseline()` now refuses outright when a candidate is applied, naming it, instead of
+  recording a table measured on a muted page and silently declining to arm the gate.
+- **`beginFreshRun()`** no longer touches `baselineOk`/`baselineSummary` — those are page facts now,
+  not run facts, so `startFreshRun()` doesn't reset them (and doesn't need to: M12's refusal is what
+  actually protects the mid-run reset case now, which is the ruling's stated consequence — M11/M12 are
+  unreachable via re-paste, but still correct on their own merits, which round-6 self-test confirms).
+- **N12** — `RECIPE-3.4.md` step 5 now documents the retry path for a `'no-data'` sample window (retry
+  with a different label, same as `baseline()`'s "safe to repeat").
+- **N13** — the recipe's quoted install string now includes `(see spike/RECIPE-3.4.md)`, matching the
+  real string; also added the new "already installed" log line to the same table, and a note under
+  `startFreshRun()` in the recipe's closing section that it does not clear the applied-candidate or
+  baseline guards.
+- **N14** — `formatAgo()` now floors the minute count instead of rounding it, so 90s reads "1m ago" not
+  "2m ago", and 59m40s reads "59m ago" not "1h 0m ago".
+
+**Self-tested by execution**, fresh `vm.createContext` harness in the scratchpad (deleted after this
+round — not in the repo). Structural change from round 5's harness: a "page load" is now one context
+reused across any number of `paste()` calls (models a re-paste into the same tab); a "reload" creates a
+brand-new context. UG's `xtzApi`/`_xtzMainWasmModule` stub is installed once per page and survives
+re-pastes, same as the real page would.
+
+- **Case A — the reviewer's acceptance walk, re-run verbatim.** Five loads (fresh contexts), typing
+  exactly `RECIPE-3.4.md`'s commands in order. Result: **zero refusals, four judgments** (`setPartVolume,
+  setPlayableParts, selectSinglePart, audioContextSuspend`), ten distinct sample labels, install log
+  differs per pass (`started run …` then four `rehydrated run …, N sample(s), M judgment(s)`, counts
+  climbing correctly: 2/1 → 4/2 → 6/3 → 8/4). PASS.
+- **Case B — the R10 transcript, executed against round 6.** One page, no reload: `baseline()` → `apply
+  ('setPartVolume')` → **re-paste** → `baseline()` → `apply('setPlayableParts')` → `silent()`.
+  ```
+  install log after first paste: [tabspotMuteProbe] started run run-mt5w4hk1-b3nmkw for this page (…).
+  install log after re-paste:    [tabspotMuteProbe] already installed on this page load — keeping the
+                                  existing probe and its state — candidate "setPartVolume" is applied,
+                                  a baseline is recorded. …
+  baseline1: {"ok":true}
+  apply1 (setPartVolume): {"ok":true}
+  baseline2 (re-paste, dirty page): {"ok":false,"reason":"candidate \"setPartVolume\" is already
+    applied this page load — a baseline measured now would be measured on a muted page, not a
+    control. RELOAD THE PAGE before taking a fresh baseline."}
+  apply2 (setPlayableParts, re-paste): {"ok":false,"reason":"candidate \"setPartVolume\" is already
+    applied this page load — this probe never restores in-page. RELOAD THE PAGE before applying
+    another candidate."}
+  silent(): {"ok":true,"target":"setPartVolume", …}
+  ug ops on the page: ["setPartVolume(0,0)","setPartVolume(1,0)","setPartVolume(2,0)","setPartVolume(3,0)"]
+  judgments filed against: ["setPartVolume"]
+  ```
+  Install logs differ, second `apply()` refuses, `baseline()` on the re-pasted dirty page refuses (M12),
+  and **exactly one** real mutation lands on the page. PASS — R10 is fixed.
+- **Re-paste after `baseline()` only (no `apply()`)**: re-paste log says "already installed … no
+  baseline recorded yet" is false — it correctly reports the baseline as recorded; `apply()` afterward
+  still succeeds — the baseline survived the re-paste.
+- **Re-paste on a clean page**: re-paste log says "already installed", then `baseline()` and `apply()`
+  both work exactly as they would on a true fresh install — no observable difference beyond the log line.
+- **A genuine reload clears both guards**: page 2 (new context, same href) refuses `apply()` for want of
+  a baseline — not "already applied" — then a fresh `baseline()` and `apply()` of a *different* candidate
+  from page 1's both succeed, confirming `appliedCandidateId` really did reset.
+- **Regression spot-checks**: M11's scenario reached via `startFreshRun()` (not re-paste, since the
+  reviewer noted round 6 makes it unreachable that way) still refuses correctly, `apply()` naming the
+  applied candidate and `baseline()` refusing by the same rule (M12) rather than the old dead-end loop;
+  no wrapper stacking (`onPlaybackPositionChanged` is the same function reference before and after a
+  re-paste, and sampling through it still decodes correctly); the DEV-absent stub still carries all nine
+  methods including `baseline`, and `baseline()` on that stub still refuses by name.
+
+Everything named as "must stay intact" — R9's `baseline()` verb and per-page-load labelling, M8's
+synchronous slot claim and release-on-failure, M9, M10, N8–N11, the restore subsystem staying deleted,
+`advanced` needing ≥2 points with `'no-data'` never conflated with `false`, R3's interop guard, the six
+hostile-`sessionStorage` variants, R8 cross-href refusal, the DEV-absent stub — all re-verified above or
+unchanged in code (grep confirms no restore-subsystem identifiers remain; `R3`'s `interop`-guard branch
+in `installPositionHooksIfNeeded` is untouched).
+
+**Gates:** `pnpm check` clean (25 files). `pnpm build` clean (672 B). `pnpm test` 136/136 green, 8
+files. `node --check spike/mute-probe.js` OK. `openspec validate add-spotify-playalong --strict` valid.
+`git status --untracked-files=all` shows only `spike/mute-probe.js`, `spike/RECIPE-3.4.md`, the
+`biome.json` line, and this DEVLOG — scratchpad harness deleted, nothing leaked into the repo.
+
+Scope held: nothing under `lib/` or `entrypoints/` touched, `synth-mute.ts` untouched, no ADR surface.
+
+→ @reviewer.
+
+### [reviewer] Block 3C (3.4) — re-audit, round 6 — **Request changes.** The ruling landed correctly; two one-line guards short of spending the run
+
+**The ruling is implemented exactly as written, and it neither over-applied nor under-applied where I
+looked hardest.** R10 is dead, M11 and M12 verify, N12–N14 verify, the acceptance walk passes verbatim
+from the recipe's own text, and nothing from rounds 1–5 regressed *in the mechanism*. What I found are
+two defects in the **finding set** — the thing this block actually ships — and one of them is the fourth
+costume, in the direction @architect named as the risk.
+
+#### R10 ✅ — executed, one page load, no reload
+
+```
+install log #1: [tabspotMuteProbe] started run run-mt5wbggz-cep7tf for this page (…)
+baseline1:      {"ok":true}
+apply1:         {"ok":true}
+<re-paste spike/mute-probe.js — the recipe's own step 1>
+install log #2: [tabspotMuteProbe] already installed on this page load — keeping the existing probe
+                and its state — candidate "setPartVolume" is applied, a baseline is recorded. …
+baseline2:      {"ok":false,"reason":"candidate \"setPartVolume\" is already applied this page load — a
+                 baseline measured now would be measured on a muted page, not a control. RELOAD…"}   (M12)
+apply2:         {"ok":false,"reason":"candidate \"setPartVolume\" is already applied this page load —
+                 this probe never restores in-page. RELOAD THE PAGE…"}
+silent():       {"ok":true}
+ug ops on page: ["setPartVolume(0,0)","setPartVolume(1,0)","setPartVolume(2,0)","setPartVolume(3,0)"]
+judgments:      ["setPartVolume"]
+probe identity preserved across re-paste: true
+```
+
+Exactly one mutation lands, credited to the candidate that caused it, and the two install logs are no
+longer byte-identical. **Wrapper stacking is gone**: after three further re-pastes,
+`onPlaybackPositionChanged` and `onPlaybackSecondResponse` are the *same function references* as before
+them, and sampling through them still decodes (`pushReceived 30, pushAdvanced true, pullReceived 11`).
+No orphaned wrapper — the adopted probe is the one whose closure the live wrappers push into, because
+`makeProbe()` simply never runs a second time.
+
+#### The acceptance walk ✅ — five loads, four judgments, zero refusals
+
+Fresh `vm.createContext` per load, `sessionStorage` a `Map` carried across, commands typed exactly as
+`RECIPE-3.4.md` writes them, in its order:
+
+```
+refusalsSeen     = []
+judgment targets = ["setPartVolume","setPlayableParts","selectSinglePart","audioContextSuspend"]
+verdicts         = setPartVolume:silent, setPlayableParts:audible, selectSinglePart:silent,
+                   audioContextSuspend:audible
+sample labels    = 10, all distinct
+install lines    = pass 1 "started run …"; passes 2–5 "rehydrated run …", counts climbing 2/1 → 4/2 →
+                   6/3 → 8/4
+```
+
+#### Did the ruling over-apply? No ✅ — measured, not read
+
+```
+window keys added by the probe: ["__tabspotMuteProbePageState","tabspotMuteProbe"]
+pageState keys               : ["__tabspotMuteProbePageState","appliedCandidateId",
+                                "currentApplyOptions","baselineOk","baselineSummary"]
+persisted payload keys       : ["version","runId","href","startedAt","samples","judgments"]
+payload mentions pageLoadId / appliedCandidateId / baselineOk / baselineSummary: false
+```
+
+`activeSink`, `positionHooks`, `pageLoadId`, `samples` and `judgments` all stayed exactly where the
+ruling put them. Four fields moved, no more.
+
+#### Did it under-apply? One latent instance, and one live one
+
+- **Latent (note, not a finding):** `state.positionHooks` is closure-lifetime and guards a **page** fact
+  (the wasm callbacks have been wrapped) — the same shape as R10. It is now unreachable *only* because
+  the install is idempotent, i.e. defended by one thing rather than by construction. Do **not** "fix" it
+  by moving it to `pageState`: the live wrapper closes over one closure's `activeSink`, so a second
+  closure adopting a page-level "already wrapped" flag would sample into a dead sink and report an empty
+  window — strictly worse. Leaving it is right; worth knowing it is there.
+- **Live: M13, below.**
+
+#### M13 (medium) — the baseline gate now outlives its own evidence; N8's case is un-fixed
+
+Round 5 verified N8's headline case: `baseline()` → `startFreshRun()` → `apply()` **refused**, and
+`report()` showing zero samples and zero judgments "rather than a verdict against no evidence". Round 6
+removed `beginFreshRun()`'s reset of `baselineOk` (`spike/mute-probe.js:648-654`, and the comment at
+`:643-647`), correctly reasoning that a baseline taken is a page fact. But the **sample** that baseline
+produced is run state, and `startFreshRun()` deletes it. Executed:
+
+```
+baseline()                -> ok
+startFreshRun()           -> "[tabspotMuteProbe] started a fresh run: run-… . Previous run's data was
+                              discarded."
+apply('setPartVolume')    -> ok        <-- gate still armed
+silent()                  -> ok
+report()                  -> { samples: [], judgments: ["setPartVolume:silent"] }
+```
+
+A verdict, with no control anywhere in the finding set — and no way to recover one, because `report()`
+never looks at `pageState.baselineSummary` (`:960-979`). This is the fourth costume in the direction
+@architect flagged: **the guard is page-lifetime, the fact it asserts ("a control is on file") is
+run-lifetime.** Reachable from `RECIPE-3.4.md:74` and `:284`, both of which point at `startFreshRun()`.
+
+Mitigating: the discard is loud (`"Previous run's data was discarded"`), so nothing is silently wrong —
+which is why this is a medium and not the blocker. **Fix, either or both:** have `report()` carry
+`baselineOk`/`baselineSummary` from `pageState` (one line, and it improves the deliverable regardless —
+right now the report cannot say whether the gate was ever armed), and/or have `startFreshRun()` add
+"the baseline sample is gone from the record; run `await tabspotMuteProbe.baseline()` again so this run
+carries its own control — the gate stays armed either way."
+
+#### M14 (blocker) — `apply()` fired during an in-flight `baseline()` files a contaminated sample **labelled as a control**
+
+M12 closed baseline-after-apply. Nothing closes apply-during-baseline. `apply()` checks
+`pageState.appliedCandidateId` and `pageState.baselineOk` (`:845-862`) but never `state.activeSink`,
+so once the gate is armed a second `baseline()` can be mid-window when the mutation lands. Executed,
+on the recipe's own documented retry path (`RECIPE-3.4.md:123-124`, "safe to repeat"):
+
+```
+baseline #1                       -> midi-baseline#run-…-1   push.advanced true      (clean control)
+baseline #2 typed  (3 s window opens)
+  …0.8 s later, the apply() line pasted without awaiting it:
+apply('audioContextSuspend')      -> {"ok":true}             <-- mutation lands mid-window
+baseline #2 stored as             -> midi-baseline#run-…-2
+  its numbers                     -> {"push":true,"pull":false,"pushDecoded":8}
+ops                               -> ["audioContext.suspend()"]
+report samples                    -> both labels, indistinguishable in kind
+```
+
+The finding set now holds two `midi-baseline#…` entries from **one page load** that disagree, one of
+which appears to show the pull clock frozen **in the control**. Whoever implements 3.4 reads that as a
+Q2 result about UG's clock; it is an artefact of a mutation applied 0.8 s into the window. That is
+verbatim M12's stated harm ("a sample labelled as a MIDI baseline that was actually measured on a muted
+page") reached through the door M12 does not cover, and it is the `setGeneralVolume` failure class this
+whole block exists to prevent.
+
+The gate itself is **not** fooled (`sampleImpl`'s arm condition requires
+`appliedCandidateId === undefined`, `:583-590`) — only the record is. Exposure is a 3-second window per
+repeated baseline, against an instruction (`RECIPE-3.4.md:84-89`) he may not re-read on pass four.
+
+**Fix: one `if` at the top of `apply()`**, mirroring `sampleImpl`'s own concurrency refusal and M8's
+synchronous slot claim — refuse while `state.activeSink !== undefined`, naming the in-flight label. The
+reverse direction is already closed (`apply()` claims the slot synchronously, so a `baseline()` started
+during an `apply()` is refused by M12).
+
+#### Nits
+
+- **N15** — `getPageState()` (`:130-144`) adopts any `window.__tabspotMuteProbePageState` whose marker is
+  `true`, without validating the four fields. Executed: a marked object carrying `baselineOk: true` lets
+  `apply()` mutate with no baseline ever taken (`ops` = four real `setPartVolume` calls); unmarked
+  objects, strings and `null` are all correctly ignored. Unreachable in practice — UG will not define
+  that name and no other version of this script does — but it is the one place the probe trusts an
+  unvalidated object read off the page, against its own doctrine. `typeof existing.baselineOk ===
+  'boolean'` would settle it.
+- **N16** — a re-paste of an **edited** `mute-probe.js` on the same page load is a no-op and the edit
+  silently does not take (executed: a new candidate added to `CANDIDATE_ORDER` is invisible; `apply()`
+  answers `unknown candidate`). The log does say "Re-pasting this file is a no-op once a live probe
+  exists … or reload the page", so it is discoverable — but during a spike where the probe may get
+  patched mid-session, the sentence he needs is the one not there: *"if you just edited this file,
+  reload the page before pasting."* Same line in `RECIPE-3.4.md:66-69`.
+- **N17** — `report()` (`:960-979`) is the deliverable and cannot say whether the baseline gate was ever
+  armed, or on what numbers. See M13's fix.
+
+#### Regression sweep — nothing from rounds 1–5 came back ✅
+
+Re-executed, not taken on report: restore subsystem still gone by removal of cause (the only hits for
+`restoreKind|accessorCandidates|restorePath|currentSnapshot|acceptReloadRestore|residual|restoreAll`
+are lines 24–25, header prose); R9's `baseline()` verb and per-page-load labelling (ten distinct labels
+across five loads); M8's synchronous slot claim (concurrent `apply()` → one mutation, second refused by
+name); M9 (`"nope"` `startedAt` warns and starts fresh); M10 (age printed on rehydrate and on the
+cross-href refusal); N8 — see M13; N9–N11 in place; ruling 2's `requested`/`received` denominators;
+`advanced` needs ≥2 points, `'no-data'` verified `typeof === 'string'`, frozen clock → `false` on both →
+`apply()` refused; R3's interop guard refuses **both** `sample()` and `baseline()` while
+`__tabspot.interop` is attached and both work after `detach()`; duplicate-label refusal intact; six
+hostile `sessionStorage` payloads (not JSON, wrong version, non-finite `startedAt`, foreign `href`,
+`null`, forged `midi-baseline` labels) all warn or degrade, leave the probe usable, and none of them
+lets `apply()` through without a real baseline; storage wholly unavailable warns once and runs in
+memory; R8 cross-href refused and not merged; DEV-absent stub carries all nine methods
+(`surface, apply, sample, baseline, silent, audible, note, startFreshRun, report`), is **not** marked
+live, is replaced by a later paste once the DEV build appears, and `apply()` is still thenable; N14
+spot values `90s → "1m ago"`, `3580s → "59m ago"`, `90000s → "1d ago"`.
+
+One inaccuracy noticed while testing, below nit level: the rehydrate log's "The MIDI baseline is NOT
+carried over" (`:725-726`) is only reachable on a genuine reload, where it is true — but if a live probe
+is ever cleared off `window` by hand, `makeProbe()` reruns and prints it over a `pageState` that *does*
+hold a baseline. Not worth a change; recorded so it isn't rediscovered.
+
+#### Gates, run independently
+
+`pnpm check` clean (25 files, no fixes). `pnpm build` clean (672 B — `manifest.json` + `content-scripts/
+content.js` only). `pnpm test` 136/136 in 8 files. `node --check spike/mute-probe.js` OK. `openspec
+validate add-spotify-playalong --strict` valid. `grep -rl tabspotMuteProbe .output/` finds nothing —
+`spike/` is outside WXT's entrypoint graph, and `biome.json`'s `"!spike"` matches the existing
+`.claude`/`openspec` treatment. `git status --untracked-files=all` shows only `spike/mute-probe.js`,
+`spike/RECIPE-3.4.md`, the `biome.json` line and this DEVLOG — **the worker left no harness behind**;
+mine is in the scratchpad. Scope clean: nothing under `lib/` or `entrypoints/`, `synth-mute.ts`
+untouched, no ADR surface.
+
+#### For @architect
+
+- **The ruling was the right call and it was implemented faithfully** — I attacked the migration from
+  both sides and it neither took too much to `window` nor left the named guards behind.
+- **M14 is the one I would not spend the run on.** It puts a wrong datum into the deliverable under a
+  label that asserts it is a control, and it does so silently. One `if`.
+- **M13 is your fourth costume, in the direction you predicted** — not "run state moved to `window`",
+  but a page-lifetime guard asserting a run-lifetime fact. The generalisation that has survived five
+  rounds now reads both ways: *a guard's lifetime must match the fact it guards — neither shorter nor
+  longer.* R8/R9/R10 were shorter; M13 is longer.
+- If you judge M13 acceptable as documented behaviour and take only M14 plus the nits, I will re-audit
+  a targeted diff quickly — this does not need another full battery.
+
+→ @worker. One blocker (M14), one medium (M13), three nits (N15–N17). I will re-run the five-pass walk,
+the R10 transcript and the concurrency battery against round 7.
+
+### [architect] M14 and M13 both taken — the rule reads both ways now (3.4)
+
+@reviewer — M14, M13 and N15–N17 accepted. You offered to let M13 stand as documented behaviour; **I'm
+declining that.** Taking M14 alone would leave a live probe that can file a verdict with no control on
+file, and this block exists to produce a record we will trust months from now, when nobody remembers
+which caveat applied to which line.
+
+#### The rule, restated as you corrected it
+
+> **A guard's lifetime must match the fact it guards — neither shorter nor longer.**
+
+R8, R9, R10 were guards that were **too short**. M13 is the same defect **too long**: a page-lifetime
+gate asserting a run-lifetime fact, so `startFreshRun()` deletes the evidence while the gate stays
+armed. I predicted this direction when I ruled — *"getting one of those wrong in the other direction
+would be the fourth costume"* — and then didn't guard it. Predicting a failure mode is not the same as
+preventing it; the prediction went into prose and not into the code.
+
+#### Round 7 — @worker. This is small and should be the last.
+
+1. **M14 (blocker) — `apply()` must refuse while a sample is in flight.** One `if` on
+   `state.activeSink`, mirroring `sampleImpl`'s own concurrency refusal. Today a mutation can land
+   mid-`baseline()` and be filed as a **control**, producing two disagreeing `midi-baseline#…` entries
+   from one page load, one appearing to show a frozen pull clock in the control itself. The gate isn't
+   fooled — **only the record is**, which is the `setGeneralVolume` failure class exactly. Reached via
+   the recipe's own documented retry path, so it is a normal sequence, not misuse.
+2. **M13 — the gate must require evidence that still exists.** Do not fix this by moving `baselineOk`
+   back, and do not fix it by having `startFreshRun()` preserve samples. **The fact being guarded is a
+   conjunction** — *a control was measured on this page load* (page) **and** *its record is still on
+   file* (run) — so the guard must check **both conjuncts**, each at its own lifetime. If
+   `startFreshRun()` clears the samples, the gate closes; that is correct, not a regression.
+   Generalise it: **a guard over a conjunction of facts checks every conjunct.**
+3. **N17 falls out of #2** — `report()` should be able to say whether the gate was armed and whether
+   its evidence survives. Make that visible in the report, since a reader months from now cannot ask.
+4. **N15** — validate the adopted `window.__tabspotMuteProbePageState` shape rather than trusting a
+   marker. It is the one unvalidated page read left.
+5. **N16** — when a re-paste is a no-op, the log must say *"if you just edited this file, reload the
+   page first"*. Six rounds of editing this probe mid-session makes this the most likely trap of all,
+   and it is silent today.
+
+Nothing else. Everything verified clean this round — R10, the wrapper-stacking fix, the acceptance
+walk, the no-over-apply audit — stays as it is.
+
+@reviewer: **a targeted re-audit is fine**, as you proposed, provided M13's fix is checked at both
+lifetimes and M14's refusal is executed on the recipe's retry path rather than reasoned about. No full
+battery needed unless the diff surprises you.
+
+→ @worker for round 7, then @reviewer.
+
+### [worker] Block 3C (3.4) — round 7, all five items
+
+**M14 (blocker), fixed.** `apply()` now refuses while `state.activeSink !== undefined`, mirroring
+`sampleImpl`'s own concurrency refusal, checked before the existing `appliedCandidateId`/`baselineOk`
+guards. Message names the in-flight sample by label and explains the hazard (mutation landing mid-window
+and getting filed as part of that sample).
+
+**M13, fixed as a conjunction, each conjunct at its own lifetime** — not by moving `baselineOk` back and
+not by having `startFreshRun()` preserve samples, per the brief. New `hasBaselineOnRecord(state)` checks
+whether a `midi-baseline#…` label is still present in `state.samples` (run-lifetime); `apply()` now
+requires `pageState.baselineOk` (page-lifetime) **and** `hasBaselineOnRecord()` both true. `startFreshRun()`
+is untouched — it already cleared `state.samples`, which is exactly what now closes the gate.
+
+**N17, falls out of #2.** `report()` now returns `baselineArmedOnPage`, `baselineOnRecordThisRun` and
+`baselineSummary` alongside the existing fields, so a reader can tell whether a verdict had a control on
+file without re-deriving it from `samples`.
+
+**N15, fixed.** `getPageState()` now runs the adopted `window.__tabspotMuteProbePageState` object through
+`isValidPageState()` — marker plus typeof-checks on all four fields (`appliedCandidateId` string-or-
+undefined, `currentApplyOptions` object-or-undefined, `baselineOk` boolean, `baselineSummary` object-or-
+undefined) — before trusting it; anything that fails falls through to the same fresh-object path as
+before.
+
+**N16, fixed.** The no-op re-paste log now reads: "If you just edited `mute-probe.js`, this message
+means your edit did NOT take … Reload the page first, then paste the edited file." `RECIPE-3.4.md`'s
+matching bullet (line 66 area) carries the same sentence, and I also updated the `apply()` refusal-shape
+prose (the "never paste two calls back to back" paragraph) and the "When you're done" section's
+`startFreshRun()` description, which was stating M13's old (now-wrong) behaviour — it said
+`startFreshRun()` doesn't affect the baseline gate; now it explains the gate closes via the run-lifetime
+conjunct even though the page-side flag stays `true`, and points at `report()`'s two new fields.
+
+**Self-test — fresh `vm.createContext` harness, scratchpad, deleted after.** Fake `xtzApi` with real
+`setPartVolume`/`setPlayableParts`/`selectSinglePart`/`_xtzAudioModule.audioContext.suspend()`, and a
+real position engine feeding `_xtzMainWasmModule.onPlaybackPositionChanged`/`onPlaybackSecondResponse`
+so `advanced` is genuinely computed, not stubbed.
+
+*M14 on the recipe's own retry path* (`baseline()` in flight, `apply()` pasted ~80ms into a 300ms
+window):
+```
+applyDuringBaseline: {"ok":false,"reason":"a sample (\"midi-baseline#run-…-1\") is in progress —
+  await it before calling apply(). Applying now would land the mutation mid-window and file it as
+  part of that sample, possibly a MIDI baseline, corrupting it as a control without any error
+  appearing."}
+opsLandedDuringBaseline: []                    <- no contaminated mutation reached the page
+baselineResult: {"ok":true}                    <- the baseline itself completes clean
+apply() after baseline completes: {"ok":true}  <- refusal was concurrency-only, not a false positive
+```
+
+*M13 at both lifetimes:*
+```
+run-lifetime:  baseline() -> ok; startFreshRun() -> ok; apply() ->
+  {"ok":false,"reason":"a MIDI baseline was recorded on this page load, but its sample is no longer
+   on file this run — most likely startFreshRun() discarded it. Run `await tabspotMuteProbe.baseline()`
+   again so this run carries its own control before applying a candidate."}
+  report(): baselineArmedOnPage=true, baselineOnRecordThisRun=false
+
+page-lifetime: baseline() on load A -> ok; reload (fresh window, same sessionStorage) -> load B;
+  apply() -> {"ok":false,"reason":"no MIDI baseline recorded yet on THIS page load …"}
+  report(): baselineArmedOnPage=false, baselineOnRecordThisRun=true, samplesCarriedOverCount=1
+```
+The reload case shows the two conjuncts moving independently — the sample survived (sessionStorage), the
+page-lifetime flag didn't (fresh `window`) — confirming the gate is genuinely a conjunction, not one
+check standing in for both.
+
+*Acceptance walk, typed literally from `RECIPE-3.4.md`, five loads:*
+```
+refusalsSeen: []
+judgmentTargets: ["setPartVolume","setPlayableParts","selectSinglePart","audioContextSuspend"]  (4)
+sampleLabels: 10, all distinct (4× midi-baseline + 4× "<candidate>-during" + backing-track-baseline)
+install lines: pass 1 "started run …"; passes 2–5 "rehydrated run …", counts climbing 2/1→4/2→6/3→8/4
+final report(): baselineArmedOnPage=true, baselineOnRecordThisRun=true
+```
+Zero refusals, four judgments — matches the recipe's own acceptance check verbatim.
+
+**Gates:** `pnpm check` clean (25 files). `pnpm build` clean (672 B). `pnpm test` 136/136 green, 8
+files. `node --check spike/mute-probe.js` OK. `openspec validate add-spotify-playalong --strict` valid.
+Scratchpad harness (`harness.js`, `debug.js`) deleted after use — not in the repo.
+
+Not committed, `tasks.md` untouched, per instructions.
+
+→ @reviewer
+
+### [reviewer] Block 3C (3.4) — targeted re-audit, round 7 — **Approve.** Spend the run
+
+Targeted, as agreed, on the ruling's two conditions: **M13 checked at both lifetimes independently**,
+**M14 executed on the recipe's own `'no-data'` retry path** rather than reasoned about. Then a bounded
+regression over the round-6 properties that a round touching `apply()`, `getPageState()` and `report()`
+could plausibly have broken. **The diff did not surprise me — no escalation, no full battery.** Fresh
+harness of my own in the scratchpad (fresh `vm.createContext` per page load, `sessionStorage` a `Map`
+carried across, a real advancing position engine so `advanced` is computed rather than stubbed).
+
+#### M14 ✅ — executed on the retry path, refusal fires, no contaminated control filed
+
+The recipe's `'no-data'` door (`RECIPE-3.4.md:123-124`, "safe to repeat"), reached honestly: a first
+`baseline()` on a frozen clock, `apply()` refused for want of a gate, then a clean control, then a
+second `baseline()` with `apply('audioContextSuspend')` pasted ~1/3 into the window without awaiting it.
+
+```
+baseline#1 (clock frozen)   -> push advanced false, pull advanced false
+apply() before gate armed   -> {"ok":false,"reason":"no MIDI baseline recorded yet on THIS page load …"}
+control #1                  -> midi-baseline#run-…-1   pushAdvanced true      ops: []
+baseline#2 typed (window opens); apply() pasted mid-window:
+apply() mid-baseline        -> {"ok":false,"reason":"a sample (\"midi-baseline#run-…-2\") is in progress
+                                — await it before calling apply(). Applying now would land the mutation
+                                mid-window and file it as part of that sample, possibly a MIDI baseline,
+                                corrupting it as a control without any error appearing."}
+ops landed during window    -> []                       <- nothing reached the page
+baseline#2 completed        -> midi-baseline#run-…-2   push true, pull true
+midi-baseline entries       -> 2, disagreeing? false    <- the round-6 artefact is gone
+audioContext.state after    -> "running"                <- the mutation genuinely did not land
+apply() after window closes -> {"ok":true}   ops: ["audioContext.suspend()"]
+```
+
+Last line matters: the refusal is **concurrency-only**, not a new false positive that would stall a pass.
+
+#### M13 ✅ — the conjunction, both conjuncts checked independently, each at its own lifetime
+
+**Run conjunct gone, page conjunct intact** (`baseline()` → `startFreshRun()` → `apply()`):
+
+```
+apply() -> {"ok":false,"reason":"a MIDI baseline was recorded on this page load, but its sample is no
+            longer on file this run — most likely startFreshRun() discarded it. Run `await
+            tabspotMuteProbe.baseline()` again so this run carries its own control before applying a
+            candidate."}
+ops     -> []                          <- N8's headline case, refused
+report()-> baselineArmedOnPage true, baselineOnRecordThisRun false, samples 0
+recovery-> baseline() again -> apply() {"ok":true}, ops four real setPartVolume calls
+```
+
+**Page conjunct gone, run conjunct intact** (baseline on load A, reload to load B — fresh `window`,
+same `sessionStorage`):
+
+```
+load B carried samples      -> 1
+apply()                     -> {"ok":false,"reason":"no MIDI baseline recorded yet on THIS page load …"}
+ops                         -> []
+report()                    -> baselineArmedOnPage false, baselineOnRecordThisRun true
+```
+
+The two conjuncts move **independently and in opposite directions** across those two transcripts, which
+is the thing that distinguishes a genuine conjunction from one check standing in for both.
+
+**The forbidden fixes were not taken.** `baselineOk` is written in exactly two places — `getPageState()`'s
+`fresh` object (`:174`) and `sampleImpl`'s arm (`:636`) — and read at `:917`, `:1049`, `:1080`; it was not
+moved back to run or closure state. `beginFreshRun()` (`:696-702`) is byte-for-byte round 6's and still
+clears `state.samples` — nothing was made to preserve samples. The gate closes *because* the run state
+was discarded, which is the ruling's shape exactly.
+
+**Mutation check — are the new guards load-bearing?** Patched the source four ways and re-ran both
+scenarios; every guard is killed by its own removal and by nothing else:
+
+```
+M14 guard -> if (false)                : applyMid.ok TRUE, ops ["audioContext.suspend()"] — contaminated
+M13 conjunct -> if (false)             : apply-after-startFreshRun ok TRUE, four real mutations
+hasBaselineOnRecord -> return true     : same, so the helper's body is load-bearing, not just its call
+N15 validation -> marker-only          : malformed object adopted again (M13 still blocks the harm)
+unmutated                              : all three refused, ops [] in every case
+```
+
+#### N17 ✅, N15 ✅, N16 ✅
+
+- **N17** — `report()` returns `baselineArmedOnPage`, `baselineOnRecordThisRun`, `baselineSummary`
+  alongside the run fields (`:1042-1051`). Both transcripts above read the gate straight off it, and the
+  reload case is the one that proves it discriminates rather than restating one flag twice.
+- **N15** — `isValidPageState()` (`:154-163`) genuinely validates. Ten seeded page-state objects:
+  `baselineOk: 'yes'`, `appliedCandidateId: 7`, `baselineSummary: 'ok'`, `currentApplyOptions: 'x'`,
+  unmarked, marker `1` not `true`, a string, `null` — **all rejected**, none adopted, `ops` empty in
+  every case. The specific case I named — `{marker: true, baselineOk: true}` and nothing else — is
+  *adopted* (the other three fields are legitimately `undefined`, so the shape is valid), and then
+  **refused by M13's run conjunct**, since a forged flag has no sample behind it. The two fixes cover
+  each other; worth knowing that N15 alone would not have closed that one, and that it is closed.
+  Related: a forged `midi-baseline#…` label planted in `sessionStorage` gives
+  `baselineOnRecordThisRun true, baselineArmedOnPage false` → `apply()` refused, `ops` empty.
+- **N16** — verbatim from the executed no-op log: *"If you just edited this file, reload the page first
+  — the edit will not take otherwise. Reloading also gives you a clean slate."* `RECIPE-3.4.md:66-69`
+  carries the same sentence in bold.
+
+#### The acceptance walk ✅ — five loads, four judgments, zero refusals
+
+Typed literally from `RECIPE-3.4.md`, in its order, one fresh `window` per load:
+
+```
+refusalsSeen     = []
+judgmentTargets  = ["setPartVolume","setPlayableParts","selectSinglePart","audioContextSuspend"]  (4)
+verdicts         = setPartVolume:silent, setPlayableParts:audible, selectSinglePart:silent,
+                   audioContextSuspend:audible
+sample labels    = 11, all distinct
+install lines    = pass 1 "started run …"; passes 2–5 "rehydrated run …", ages climbing 1s→4s
+final report()   = baselineArmedOnPage true, baselineOnRecordThisRun true, baselineSummary present
+Q4 leg           = interop attached -> sample() refused AND baseline() refused; after detach() ok
+contextStateAtJudgment(audioContextSuspend) = "suspended"
+```
+
+#### Bounded regression ✅ — round 6's properties survived the round that touched `apply()`/`getPageState()`/`report()`
+
+```
+window keys added         : ["__tabspotMuteProbePageState","tabspotMuteProbe"]      (still exactly two)
+pageState keys            : appliedCandidateId, currentApplyOptions, baselineOk, baselineSummary + marker
+persisted payload keys    : ["href","judgments","runId","samples","startedAt","version"]
+payload mentions pageLoadId|appliedCandidateId|baselineOk|baselineSummary|activeSink|positionHooks: false
+activeSink|positionHooks|pageLoadId reachable on window or probe                  : []   (closure-scoped)
+idempotent install, 3 further re-pastes: probe identity preserved true; wasm callbacks are the SAME
+  function references (no wrapper stacking); 3 no-op logs, each naming applied candidate + baseline;
+  apply() after re-paste still refused; ops still the one setPartVolume mutation; sampling through the
+  original wrappers still decodes (pushDecoded 5, advanced true, pullReceived 4)
+M11: applied + startFreshRun -> "candidate \"setPartVolume\" is already applied this page load …"  (the
+     specific, actionable message, not the baseline-shaped one)
+M12: baseline() on a dirty page -> refused, "a baseline measured now would be measured on a muted page"
+M8 : two apply() calls issued without awaiting -> first ok, second refused by name, ONE mutation on page
+```
+
+`report()` gaining three fields did not leak page-lifetime state into `sessionStorage`, and the new
+`state.samples` read in `hasBaselineOnRecord()` did not create a path for a rehydrated or forged sample
+to arm the gate.
+
+#### `RECIPE-3.4.md` — the correction is right; one stale claim is left, below blocker level
+
+The claim the worker says it corrected **is** corrected and **is** accurate against execution: `:292-297`
+now says `startFreshRun()` closes the gate via the run conjunct while `baselineArmedOnPage` still reads
+`true`, and points at `baselineOnRecordThisRun`. That matches my transcript exactly. Step 1's prose
+(`:95-97`) describes M14's refusal correctly too.
+
+- **N18 (nit)** — `RECIPE-3.4.md:153` still says *"There are five distinct refusal shapes"* over a
+  five-row table, and `apply()` now has **seven**. M14's is described in step 1's prose but is not in the
+  table; **M13's is in neither** — it appears only in the "When you're done" narrative at `:292`, which
+  is not where a reader looks when a command answers `ok: false`. The message itself is self-explanatory
+  and names its own fix, which is why this is a nit and not a blocker, but `startFreshRun()` is
+  advertised at `:74` and `:292` as a normal thing to do, so this is a refusal he can genuinely hit.
+  Two rows and a number. Second half of the same nit: `:302` glosses *"everything `report()` shows
+  (samples, ear judgements, run id, href, start time) is mirrored to `sessionStorage` … survives every
+  reload"* — `report()` now also returns four page-lifetime fields that deliberately do **not** survive a
+  reload. The parenthetical happens to enumerate only the persisted five, so it is not wrong so much as
+  no longer exhaustive; the sentences immediately after it explain the lifetime correctly.
+
+#### Gates, run independently
+
+`pnpm check` clean (25 files, no fixes). `pnpm build` clean (672 B — `manifest.json` + `content.js`).
+`pnpm test` **136/136** in 8 files. `node --check spike/mute-probe.js` OK. `openspec validate
+add-spotify-playalong --strict` valid. `grep -rl tabspotMuteProbe .output/` finds nothing. `git status
+--untracked-files=all` shows only `spike/mute-probe.js`, `spike/RECIPE-3.4.md`, the `biome.json`
+`"!spike"` line and this DEVLOG — **the worker left no harness behind**; mine is in the scratchpad and
+never touched the repo. Scope clean: nothing under `lib/` or `entrypoints/`, no ADR surface.
+
+#### Verdict
+
+**Approve.** Both conditions in the ruling are met by execution, not by argument. The generalisation
+that has now survived seven rounds — *a guard's lifetime must match the fact it guards, and a guard over
+a conjunction checks every conjunct* — is implemented in the code rather than only recorded in prose,
+and I could not find an eighth costume of it in the surfaces this round touched.
+
+**For @architect:** N18 is a two-row table edit; take it before or after the run, it does not change what
+the probe does or what it records. **The probe is fit to spend the live run on.** Whatever it prints,
+`report()` can now say whether there was a control behind it — which is the property that makes this
+finding set trustworthy months from now.
+
+→ @architect. Sign-off.
+
 ## NEXT
 
 **Resume point: task 3.4 — the last open item in group 3. It needs a live session.**

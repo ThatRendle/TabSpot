@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": false,
-    "includes": ["**", "!.claude", "!openspec"]
+    "includes": ["**", "!.claude", "!openspec", "!spike"]
   },
   "formatter": {
     "enabled": true,
