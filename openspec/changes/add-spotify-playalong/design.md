@@ -424,6 +424,13 @@ were 0.488–1.0 and a guess would have silently flattened the mix on eight of t
 **`chords`** with millisecond timings — a tempo and section map from UG rather than one TabSpot
 computes.
 
+**Consequence of the attribution mechanism's dedup collision (block 3F round 3, R23):** if the user
+drags a part's fader to exactly `0` by hand while TabSpot has UG's synth muted, that edit is
+indistinguishable from one of TabSpot's own mute echoes (`live` already reads `0` for every muted
+part), so it is restored to its pre-mute volume at un-mute rather than left silent. No spec violation
+— the part stays silent for the whole muted duration, so UG Pro's synth still produces no sound while
+TabSpot is playing — and no discriminator exists to close this without UG's own writer identity.
+
 ### 13. The roster is captured at page load, on every UG page — dormancy is about UG's behaviour
 
 `onScoreLoaded` fires **once, during page load**, and TabSpot attaches later. On a tab that was already

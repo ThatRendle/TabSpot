@@ -38,6 +38,31 @@ export {
 } from './load-recorder.ts';
 export type { Logger } from './logger.ts';
 export { consoleLogger } from './logger.ts';
+export type { PartMuteController, PartMuteSource } from './part-mute.ts';
+export { createPartMuteController } from './part-mute.ts';
+export type {
+  ApplyRosterUpdateResult,
+  ParseRosterJsonResult,
+  PartRosterBridge,
+  PartRosterEntry,
+  PartRosterTracker,
+} from './part-roster.ts';
+export {
+  createPartRosterTracker,
+  isPartRosterBridge,
+  isSmallNonNegativeInteger,
+  isUnitVolume,
+  parseRosterJson,
+} from './part-roster.ts';
+export type {
+  PartRosterCapture,
+  StartPartRosterCaptureOptions,
+} from './part-roster-capture.ts';
+export {
+  PART_ROSTER_CAPTURE_MAX_POLLS,
+  PART_ROSTER_CAPTURE_POLL_INTERVAL_MS,
+  startPartRosterCapture,
+} from './part-roster-capture.ts';
 export type { PositionDiscontinuity, RewindWatcher } from './poll.ts';
 export {
   createRewindWatcher,
@@ -68,7 +93,6 @@ export type {
   XtzCallbackName,
 } from './xtz-hooks.ts';
 export {
-  describeCallbackIssue,
   getWasmModule,
   hookWasmCallback,
   validateWasmCallbacks,

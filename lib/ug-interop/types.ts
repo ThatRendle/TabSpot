@@ -64,10 +64,12 @@ export type Unsubscribe = () => void;
  * - `'hook-uninstalled'` — `_xtzMainWasmModule[name]` is no longer the wrapper `attach()` installed.
  * - `'pull-unresponsive'` — `requestPlaybackSecond()` produced no synchronous
  *   `onPlaybackSecondResponse` for several consecutive polls in a row.
- * - `'mute-callback-unavailable'` — `_xtzMainWasmModule.onGeneralAudioStateChanged` was missing or not
- *   a function at attach time. Reported, not attach-fatal (block 3.5, round 2 — Product Owner ruling):
- *   TabSpot loses muting for this session, not the whole play-along, and 3.4's mechanism this callback
- *   feeds is currently refuted.
+ * - `'mute-callback-unavailable'` — no part-roster bridge (`window.__tabspotPartRoster`,
+ *   `part-roster-capture.ts`) was found at attach time, or it exists but has never captured a roster —
+ *   `onScoreLoaded` was not observed for this page load, so `setSynthMuted` has nothing to restore to
+ *   (design.md decisions 12/13). Reported, not attach-fatal (block 3.5, round 2 — Product Owner
+ *   ruling, re-pointed at 3.4's actual mechanism in block 3F): TabSpot loses muting for this session,
+ *   not the whole play-along.
  */
 export type UgInteropFailure =
   | { readonly kind: 'xtz-api-unreachable'; readonly reason: string }
@@ -97,7 +99,7 @@ export interface UgInterop {
    * reported through `CreateUgInteropResult`, before a `UgInterop` exists to subscribe to.
    */
   onFailure(listener: (failure: UgInteropFailure) => void): Unsubscribe;
-  /** Mutes/unmutes UG's synth engine (`setGeneralVolume`) without otherwise touching the page. */
+  /** Mutes/unmutes every part (`setPartVolume`, zeroed and restored per part) without otherwise touching the page. */
   setSynthMuted(muted: boolean): void;
   /** Seeks UG's transport to the given elapsed second (`xtzApi.setPlayPositionByTime`). */
   seekTo(seconds: number): void;

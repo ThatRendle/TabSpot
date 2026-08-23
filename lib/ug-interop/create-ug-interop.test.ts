@@ -1,6 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createUgInterop } from './create-ug-interop.ts';
 import type { Logger } from './logger.ts';
+import type { PartRosterBridge } from './part-roster.ts';
+import { createPartRosterTracker } from './part-roster.ts';
 import type { PollScheduler } from './poll-loop.ts';
 
 interface WasmModuleStub {
@@ -8,6 +10,32 @@ interface WasmModuleStub {
   onPlaybackPositionChanged?: (...args: unknown[]) => void;
   onPlaybackSecondResponse?: (...args: unknown[]) => void;
   onGeneralAudioStateChanged?: (...args: unknown[]) => void;
+}
+
+/**
+ * A fake `PartRosterBridge` matching what `part-roster-capture.ts` would have published on
+ * `window.__tabspotPartRoster` by the time `attach()` runs — `createUgInterop`'s tests inject it
+ * directly via `options.partRosterSource` rather than touching the real global, keeping the fake page
+ * free of any `window` dependency.
+ */
+function fakePartRosterBridge(
+  seed?: {
+    readonly num: number;
+    readonly partName: string;
+    readonly volume: number;
+  }[],
+) {
+  const tracker = createPartRosterTracker();
+  if (seed !== undefined) {
+    tracker.applyBaseline(seed);
+  }
+  const bridge: PartRosterBridge = {
+    getRoster: () => tracker.getRoster(),
+    expectOwnWrite: (part, volume) => tracker.expectOwnWrite(part, volume),
+    withdrawOwnWrite: (part, volume) => tracker.withdrawOwnWrite(part, volume),
+    onExternalChange: (listener) => tracker.onExternalChange(listener),
+  };
+  return { bridge, tracker };
 }
 
 function fakeScheduler() {
@@ -39,10 +67,12 @@ function fakeLogger(): Logger & { warnings: string[] } {
  * Builds a synthetic page: a document whose `querySelectorAll('*')` scan turns up one element
  * carrying an own `__k` — a Preact-shaped host wrapping a component with an own `xtzApi`, whose
  * `_xtzMainWasmModule` is the object under test. `xtzApi`'s methods talk to the wasm module the way
- * the live engine was measured to: `requestPlaybackSecond()` and `setGeneralVolume()` synchronously
- * invoke the corresponding callback on the wasm module, exactly as `onPlaybackSecondResponse` and
- * `onGeneralAudioStateChanged` were measured to fire live. Other, unrelated elements are mixed into
- * the scan so the fake exercises the same "scan finds the one that matters" path the live page does.
+ * the live engine was measured to: `requestPlaybackSecond()` synchronously invokes
+ * `onPlaybackSecondResponse`, and `setPartVolume(part, volume)` records the per-part volume this fake
+ * tracks (`getVolume(part)`) — `_xtzMainWasmModule` itself carries no readable part-volume state live,
+ * per decision 12, so nothing here wires it back through a callback. Other, unrelated elements are
+ * mixed into the scan so the fake exercises the same "scan finds the one that matters" path the live
+ * page does.
  */
 function fakePage(
   overrides: {
@@ -50,7 +80,7 @@ function fakePage(
     wrongTypeCallback?: keyof WasmModuleStub;
     omitXtzApiControl?:
       | 'requestPlaybackSecond'
-      | 'setGeneralVolume'
+      | 'setPartVolume'
       | 'setPlayPositionByTime';
   } = {},
 ) {
@@ -71,7 +101,7 @@ function fakePage(
   }
   const setPlayPositionByTime = vi.fn();
   let pullResponse = 0;
-  let currentVolume = 0.8;
+  const volumesByPart = new Map<number, number>();
   let pullResponsive = true;
 
   const xtzApi = {
@@ -81,9 +111,8 @@ function fakePage(
         wasmModule.onPlaybackSecondResponse?.(pullResponse);
       }
     }),
-    setGeneralVolume: vi.fn((volume: number) => {
-      currentVolume = volume;
-      wasmModule.onGeneralAudioStateChanged?.(volume, 0, 0);
+    setPartVolume: vi.fn((part: number, volume: number) => {
+      volumesByPart.set(part, volume);
     }),
     setPlayPositionByTime,
   };
@@ -135,7 +164,8 @@ function fakePage(
     setScanFindsDifferentApi: (finds: boolean) => {
       scanFindsDifferentApi = finds;
     },
-    getVolume: () => currentVolume,
+    getVolume: (part: number) => volumesByPart.get(part),
+    setPartVolume: xtzApi.setPartVolume,
     fireTransport: (signal: number) =>
       wasmModule.onPlaybackStatusChanged?.(signal),
     firePosition: (args: unknown[]) =>
@@ -150,17 +180,32 @@ function fakePage(
  * `fakeScheduler()` only remembers the *last* callback registered with it, so sharing one between two
  * concurrently-running loops would silently drop whichever registered first.
  */
+/** Seed used unless a test wants to exercise "no roster" directly. */
+const DEFAULT_ROSTER_SEED = [
+  { num: 0, partName: 'Vocal', volume: 1.0 },
+  { num: 1, partName: 'Bass Guitar', volume: 0.8 },
+];
+
 function setupInterop(
   page: ReturnType<typeof fakePage>,
-  overrides: { logger?: Logger & { warnings: string[] } } = {},
+  overrides: {
+    logger?: Logger & { warnings: string[] };
+    /** `undefined` means "no bridge at all" — pass explicitly to test that path. */
+    partRosterSource?: PartRosterBridge;
+  } = {},
 ) {
   const position = fakeScheduler();
   const presence = fakeScheduler();
   const logger = overrides.logger ?? fakeLogger();
+  const partRosterSource =
+    'partRosterSource' in overrides
+      ? overrides.partRosterSource
+      : fakePartRosterBridge(DEFAULT_ROSTER_SEED).bridge;
   const result = createUgInterop(page.document, {
     scheduler: position.scheduler,
     presenceScheduler: presence.scheduler,
     logger,
+    partRosterSource,
   });
   return { result, position, presence, logger };
 }
@@ -261,20 +306,74 @@ describe('createUgInterop', () => {
     ]);
   });
 
-  it('mutes and restores the synth through setSynthMuted, verified via onGeneralAudioStateChanged', () => {
+  it('mutes and restores every roster part through setSynthMuted, per the roster bridge', () => {
     const page = fakePage();
     const { result } = setupInterop(page);
     if (!result.ok) throw new Error(result.reason);
 
-    // UG reports its own starting volume once, as the controller observed it live (DEVLOG.md: fired
-    // `[0.8, 0, 0]`) — restore() can only recover a volume the controller actually saw.
-    page.wasmModule.onGeneralAudioStateChanged?.(0.8, 0, 0);
-
     result.interop.setSynthMuted(true);
-    expect(page.getVolume()).toBe(0);
+    expect(page.getVolume(0)).toBe(0);
+    expect(page.getVolume(1)).toBe(0);
 
     result.interop.setSynthMuted(false);
-    expect(page.getVolume()).toBe(0.8);
+    expect(page.getVolume(0)).toBe(1.0);
+    expect(page.getVolume(1)).toBe(0.8);
+  });
+
+  it('setSynthMuted(true) is a no-op — never calls setPartVolume — when no roster is available', () => {
+    const page = fakePage();
+    const { result } = setupInterop(page, { partRosterSource: undefined });
+    if (!result.ok) throw new Error(result.reason);
+
+    result.interop.setSynthMuted(true);
+
+    expect(page.setPartVolume).not.toHaveBeenCalled();
+  });
+
+  it("wires expectOwnWrite through to the part-roster bridge, end to end — the interop's own echo does not corrupt the baseline (round 2)", () => {
+    // Proves the wiring in createUgInterop() itself, not just the isolated modules — an echo that
+    // reaches the SAME bridge the interop was given must not flatten it, the way B1 did in round 1.
+    const { bridge, tracker } = fakePartRosterBridge(DEFAULT_ROSTER_SEED);
+    const page = fakePage();
+    const recordVolume = page.setPartVolume.getMockImplementation();
+    page.setPartVolume.mockImplementation((part: number, volume: number) => {
+      recordVolume?.(part, volume);
+      tracker.applyUpdate(part, volume); // the engine echoing our own write back, synchronously
+    });
+    const { result } = setupInterop(page, { partRosterSource: bridge });
+    if (!result.ok) throw new Error(result.reason);
+
+    result.interop.setSynthMuted(true);
+    result.interop.setSynthMuted(false);
+
+    expect(tracker.getRoster()).toEqual(
+      new Map([
+        [0, 1.0],
+        [1, 0.8],
+      ]),
+    ); // the baseline survived the round trip — the echo was attributed to us, not to UG
+  });
+
+  it("wires onExternalChange through to the part-roster bridge, end to end — a genuine UG-originated change while muted re-mutes through the interop's own setSynthMuted (round 2, ruling 2)", () => {
+    // R22 (block 3F round 3): the sibling wire (expectOwnWrite, above) is pinned, but this one —
+    // `onExternalChange: (listener) => partRosterSource?.onExternalChange(listener) ?? (() => {})` —
+    // was not. Replacing it with a no-op left every part-mute unit test green (they subscribe
+    // directly to their own fake source) while unwiring ruling 2 from the real interop entirely.
+    // This drives the SAME bridge createUgInterop() was given, through the real tracker, so a
+    // no-op wire fails it.
+    const { bridge, tracker } = fakePartRosterBridge(DEFAULT_ROSTER_SEED);
+    const page = fakePage();
+    const { result } = setupInterop(page, { partRosterSource: bridge });
+    if (!result.ok) throw new Error(result.reason);
+
+    result.interop.setSynthMuted(true);
+    page.setPartVolume.mockClear();
+
+    // A genuine UG-originated change to part 0 while muted — NOT one of this module's own writes,
+    // so it goes straight through the bridge's applyUpdate rather than via expectOwnWrite.
+    tracker.applyUpdate(0, 0.5);
+
+    expect(page.setPartVolume).toHaveBeenCalledWith(0, 0); // re-muted
   });
 
   it('seekTo() calls setPlayPositionByTime', () => {
@@ -324,18 +423,19 @@ describe('createUgInterop', () => {
     expect(transportUpdates).toEqual(['playing']);
   });
 
-  it('dispose() restores the synth if it was left muted — a mute must not outlive the interop', () => {
+  it('dispose() restores every part if it was left muted — a mute must not outlive the interop', () => {
     const page = fakePage();
     const { result } = setupInterop(page);
     if (!result.ok) throw new Error(result.reason);
 
-    page.wasmModule.onGeneralAudioStateChanged?.(0.8, 0, 0);
     result.interop.setSynthMuted(true);
-    expect(page.getVolume()).toBe(0);
+    expect(page.getVolume(0)).toBe(0);
+    expect(page.getVolume(1)).toBe(0);
 
     result.interop.dispose();
 
-    expect(page.getVolume()).toBe(0.8);
+    expect(page.getVolume(0)).toBe(1.0);
+    expect(page.getVolume(1)).toBe(0.8);
   });
 
   it('logs, rather than crashes, on an unrecognised transport signal — UG measured only 0 and 1', () => {
@@ -434,10 +534,10 @@ describe('createUgInterop', () => {
       if (result.ok) throw new Error('expected failure');
       expect(result.reason).toContain('setPlayPositionByTime');
       expect(result.reason).not.toContain('requestPlaybackSecond');
-      expect(result.reason).not.toContain('setGeneralVolume');
+      expect(result.reason).not.toContain('setPartVolume');
     });
 
-    it('attaches successfully when onGeneralAudioStateChanged is missing — decoupled, block 3.5 round 2', () => {
+    it('attaches successfully when onGeneralAudioStateChanged is missing — never hooked at all since block 3F', () => {
       const page = fakePage({ omitCallback: 'onGeneralAudioStateChanged' });
       // Medium 3 (block 3.5 round 2 re-audit): routed through setupInterop's fake schedulers — a
       // bare createUgInterop() call here starts the presence loop (alive from construction) against
@@ -457,31 +557,12 @@ describe('createUgInterop', () => {
     });
   });
 
-  describe('D1 decoupled — mute-callback-unavailable, via onFailure', () => {
-    it('reports mute-callback-unavailable, with a pinned reason, when onGeneralAudioStateChanged is missing', () => {
-      const page = fakePage({ omitCallback: 'onGeneralAudioStateChanged' });
-      const { result, presence } = setupInterop(page);
-      if (!result.ok) throw new Error(result.reason);
-
-      const failures: unknown[] = [];
-      result.interop.onFailure((failure) => failures.push(failure));
-
-      presence.tick();
-
-      expect(failures).toEqual([
-        {
-          kind: 'mute-callback-unavailable',
-          reason:
-            '_xtzMainWasmModule has no own onGeneralAudioStateChanged; muting is unavailable for this session',
-        },
-      ]);
-    });
-
-    it('reports mute-callback-unavailable, distinctly, when onGeneralAudioStateChanged is present but not a function', () => {
-      const page = fakePage({
-        wrongTypeCallback: 'onGeneralAudioStateChanged',
+  describe('D1 decoupled — mute-callback-unavailable, via onFailure (block 3F: sourced from the part-roster bridge, not onGeneralAudioStateChanged)', () => {
+    it('reports mute-callback-unavailable, with a pinned reason, when no part-roster bridge is present at all', () => {
+      const page = fakePage();
+      const { result, presence } = setupInterop(page, {
+        partRosterSource: undefined,
       });
-      const { result, presence } = setupInterop(page);
       if (!result.ok) throw new Error(result.reason);
 
       const failures: unknown[] = [];
@@ -493,12 +574,34 @@ describe('createUgInterop', () => {
         {
           kind: 'mute-callback-unavailable',
           reason:
-            '_xtzMainWasmModule has own onGeneralAudioStateChanged, but it is not a function (got string); muting is unavailable for this session',
+            'window.__tabspotPartRoster is not present — the part-roster capture content script did not run before attach(); muting is unavailable for this session',
         },
       ]);
     });
 
-    it('never reports mute-callback-unavailable when the callback is present and correct', () => {
+    it('reports mute-callback-unavailable, distinctly, when a bridge is present but has never captured a roster', () => {
+      const page = fakePage();
+      const { bridge } = fakePartRosterBridge(); // no baseline applied
+      const { result, presence } = setupInterop(page, {
+        partRosterSource: bridge,
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      const failures: unknown[] = [];
+      result.interop.onFailure((failure) => failures.push(failure));
+
+      presence.tick();
+
+      expect(failures).toEqual([
+        {
+          kind: 'mute-callback-unavailable',
+          reason:
+            'no part roster has been captured yet (onScoreLoaded not observed for this page load); muting is unavailable until it is',
+        },
+      ]);
+    });
+
+    it('never reports mute-callback-unavailable when the roster is present', () => {
       const page = fakePage();
       const { result, presence } = setupInterop(page);
       if (!result.ok) throw new Error(result.reason);
@@ -513,9 +616,11 @@ describe('createUgInterop', () => {
       expect(failures).toEqual([]);
     });
 
-    it('reports mute-callback-unavailable only once, across many presence ticks', () => {
-      const page = fakePage({ omitCallback: 'onGeneralAudioStateChanged' });
-      const { result, presence } = setupInterop(page);
+    it('reports mute-callback-unavailable only once, across many presence ticks, while the condition persists', () => {
+      const page = fakePage();
+      const { result, presence } = setupInterop(page, {
+        partRosterSource: undefined,
+      });
       if (!result.ok) throw new Error(result.reason);
 
       const failures: unknown[] = [];
@@ -528,51 +633,72 @@ describe('createUgInterop', () => {
       expect(failures).toHaveLength(1);
     });
 
-    it('never hooks onGeneralAudioStateChanged when it is missing — blocker, block 3.5 round 3', () => {
-      // Verified live against the real module (round-2 re-audit): before this fix, attach() added a
-      // callback name UG never defined, and it stayed added after dispose() — on an object whose
-      // function-pointer table looks names up dynamically at call time.
-      const page = fakePage({ omitCallback: 'onGeneralAudioStateChanged' });
-      const { result } = setupInterop(page);
-      if (!result.ok) throw new Error(result.reason);
-
-      expect(Object.hasOwn(page.wasmModule, 'onGeneralAudioStateChanged')).toBe(
-        false,
-      );
-
-      result.interop.dispose();
-
-      expect(Object.hasOwn(page.wasmModule, 'onGeneralAudioStateChanged')).toBe(
-        false,
-      );
-    });
-
-    it('never hooks onGeneralAudioStateChanged when it is present but not a function', () => {
-      // Before this fix, dispose() restored `undefined`, destroying UG's original (non-function)
-      // value unrecoverably — attach()/dispose() must leave it exactly as found.
-      const page = fakePage({
-        wrongTypeCallback: 'onGeneralAudioStateChanged',
+    it('recovers when the roster arrives on a later presence tick, and does not re-notify once it has (round 2, B3)', () => {
+      // Round 1 named this "resets and re-notifies if the roster later disappears again" — a roster
+      // cannot disappear once captured (PartRosterTracker.getRoster() is monotonic) and
+      // partRosterSource is captured once at attach, so that behaviour was never reachable. What IS
+      // reachable, and worth pinning, is the one-way recovery this check exists for: a bridge whose
+      // roster genuinely arrives after attach() first found it missing must stop reporting failure —
+      // without needing (or performing) any reset, since there is nothing left to reset from.
+      const page = fakePage();
+      const { tracker, bridge } = fakePartRosterBridge(); // starts with no baseline
+      const { result, presence } = setupInterop(page, {
+        partRosterSource: bridge,
       });
+      if (!result.ok) throw new Error(result.reason);
+
+      const failures: unknown[] = [];
+      result.interop.onFailure((failure) => failures.push(failure));
+
+      presence.tick();
+      expect(failures).toHaveLength(1);
+
+      tracker.applyBaseline(DEFAULT_ROSTER_SEED); // the document_start listener catches up
+      presence.tick();
+      presence.tick();
+      expect(failures).toHaveLength(1); // recovered — no fresh notification for a healthy roster
+    });
+
+    it('a fresh interop instance on a bridge that never captured anything is its own episode', () => {
+      const { bridge: neverCaptured } = fakePartRosterBridge();
+      const { result, presence } = setupInterop(fakePage(), {
+        partRosterSource: neverCaptured,
+      });
+      if (!result.ok) throw new Error(result.reason);
+      const failures: unknown[] = [];
+      result.interop.onFailure((failure) => failures.push(failure));
+
+      presence.tick();
+
+      expect(failures).toHaveLength(1);
+    });
+
+    it('never hooks onGeneralAudioStateChanged — mute is sourced from the part-roster bridge, not that callback', () => {
+      const page = fakePage({ omitCallback: 'onGeneralAudioStateChanged' });
       const { result } = setupInterop(page);
       if (!result.ok) throw new Error(result.reason);
 
-      expect(page.wasmModule.onGeneralAudioStateChanged).toBe('not a function');
+      expect(Object.hasOwn(page.wasmModule, 'onGeneralAudioStateChanged')).toBe(
+        false,
+      );
 
       result.interop.dispose();
 
-      expect(page.wasmModule.onGeneralAudioStateChanged).toBe('not a function');
+      expect(Object.hasOwn(page.wasmModule, 'onGeneralAudioStateChanged')).toBe(
+        false,
+      );
     });
 
-    it('reports the same mute-callback-unavailable reason across a fresh attach on the same module (diagnostic no longer degrades)', () => {
-      const page = fakePage({ omitCallback: 'onGeneralAudioStateChanged' });
-      const first = setupInterop(page);
+    it('reports the same mute-callback-unavailable reason across a fresh attach with no bridge (diagnostic no longer degrades)', () => {
+      const page = fakePage();
+      const first = setupInterop(page, { partRosterSource: undefined });
       if (!first.result.ok) throw new Error(first.result.reason);
       const firstFailures: unknown[] = [];
       first.result.interop.onFailure((failure) => firstFailures.push(failure));
       first.presence.tick();
       first.result.interop.dispose();
 
-      const second = setupInterop(page);
+      const second = setupInterop(page, { partRosterSource: undefined });
       if (!second.result.ok) throw new Error(second.result.reason);
       const secondFailures: unknown[] = [];
       second.result.interop.onFailure((failure) =>
@@ -585,9 +711,139 @@ describe('createUgInterop', () => {
         {
           kind: 'mute-callback-unavailable',
           reason:
-            '_xtzMainWasmModule has no own onGeneralAudioStateChanged; muting is unavailable for this session',
+            'window.__tabspotPartRoster is not present — the part-roster capture content script did not run before attach(); muting is unavailable for this session',
         },
       ]);
+    });
+  });
+
+  describe('B2 — the part-roster bridge crosses window and is validated at the consumer', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('treats a non-object window.__tabspotPartRoster exactly like an absent one — no throw out of the presence tick', () => {
+      const page = fakePage();
+      vi.stubGlobal('window', { __tabspotPartRoster: 'not a bridge' });
+      const position = fakeScheduler();
+      const presence = fakeScheduler();
+      const logger = fakeLogger();
+
+      const result = createUgInterop(page.document, {
+        scheduler: position.scheduler,
+        presenceScheduler: presence.scheduler,
+        logger,
+      });
+      if (!result.ok) throw new Error(result.reason);
+      const failures: unknown[] = [];
+      result.interop.onFailure((failure) => failures.push(failure));
+
+      expect(() => presence.tick()).not.toThrow();
+
+      expect(failures).toEqual([
+        {
+          kind: 'mute-callback-unavailable',
+          reason:
+            'window.__tabspotPartRoster is not present — the part-roster capture content script did not run before attach(); muting is unavailable for this session',
+        },
+      ]);
+      expect(
+        logger.warnings.some((w) => w.includes('not a valid PartRosterBridge')),
+      ).toBe(true);
+    });
+
+    it('treats a bridge missing expectOwnWrite/onExternalChange as absent — a partial impersonator does not get treated as real', () => {
+      const page = fakePage();
+      vi.stubGlobal('window', {
+        __tabspotPartRoster: { getRoster: () => new Map([[0, 1.0]]) },
+      });
+      const position = fakeScheduler();
+      const presence = fakeScheduler();
+
+      const result = createUgInterop(page.document, {
+        scheduler: position.scheduler,
+        presenceScheduler: presence.scheduler,
+        logger: fakeLogger(),
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      result.interop.setSynthMuted(true);
+
+      expect(page.setPartVolume).not.toHaveBeenCalled();
+    });
+
+    it('a getRoster() that throws does not stop the presence loop — xtz-api-unreachable detection keeps running', () => {
+      const page = fakePage();
+      const throwingBridge: PartRosterBridge = {
+        getRoster: () => {
+          throw new Error('tampered bridge boom');
+        },
+        expectOwnWrite: vi.fn(),
+        withdrawOwnWrite: vi.fn(),
+        onExternalChange: () => () => {},
+      };
+      const { result, presence, logger } = setupInterop(page, {
+        partRosterSource: throwingBridge,
+      });
+      if (!result.ok) throw new Error(result.reason);
+      const failures: unknown[] = [];
+      result.interop.onFailure((failure) => failures.push(failure));
+
+      expect(() => presence.tick()).not.toThrow();
+      expect(logger.warnings.some((w) => w.includes('threw'))).toBe(true);
+
+      // A second tick proves the loop is still alive, not merely that the first call survived.
+      page.setScanFindsHost(false);
+      presence.tick();
+      expect(
+        failures.some(
+          (f) => (f as { kind: string }).kind === 'xtz-api-unreachable',
+        ),
+      ).toBe(true);
+    });
+  });
+
+  describe('N3 — the receiver binding on the xtzApi controls', () => {
+    it('setSynthMuted does not throw against a real class instance whose methods read `this`', () => {
+      // Round-1 fakes were all plain objects, so an unbound `setPartVolume.call` regression (dropping
+      // `.call(xtzApi, …)`) survived the whole suite. A class instance's methods genuinely need `this`.
+      class FakeXtzApi {
+        _xtzMainWasmModule = {
+          onPlaybackStatusChanged: vi.fn(),
+          onPlaybackPositionChanged: vi.fn(),
+          onPlaybackSecondResponse: vi.fn(),
+        };
+        private vols = new Map<number, number>([
+          [0, 1.0],
+          [1, 0.8],
+        ]);
+        requestPlaybackSecond(): void {
+          this._xtzMainWasmModule.onPlaybackSecondResponse(0);
+        }
+        setPartVolume(part: number, volume: number): void {
+          this.vols.set(part, volume); // throws if called unbound (`this` undefined)
+        }
+        setPlayPositionByTime(): void {}
+        getVolume(part: number): number | undefined {
+          return this.vols.get(part);
+        }
+      }
+      const xtzApi = new FakeXtzApi();
+      const host = { __k: [{ __c: { xtzApi } }] };
+      const document = {
+        querySelectorAll: vi.fn(() => [host]),
+      } as unknown as Document;
+      const { bridge } = fakePartRosterBridge(DEFAULT_ROSTER_SEED);
+
+      const result = createUgInterop(document, {
+        logger: fakeLogger(),
+        partRosterSource: bridge,
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      expect(() => result.interop.setSynthMuted(true)).not.toThrow();
+      expect(xtzApi.getVolume(0)).toBe(0);
+      expect(xtzApi.getVolume(1)).toBe(0);
     });
   });
 

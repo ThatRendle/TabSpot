@@ -4,9 +4,10 @@ import {
 } from './decode-position.ts';
 import { findXtzApi } from './find-xtz-api.ts';
 import { consoleLogger, type Logger } from './logger.ts';
+import { createPartMuteController } from './part-mute.ts';
+import { isPartRosterBridge, type PartRosterBridge } from './part-roster.ts';
 import { createRewindWatcher, POLL_INTERVAL_MS } from './poll.ts';
 import { createPositionPollLoop, type PollScheduler } from './poll-loop.ts';
-import { createSynthMuteController } from './synth-mute.ts';
 import { decodeTransportSignal } from './transport.ts';
 import type {
   PlaybackPositionUpdate,
@@ -16,7 +17,6 @@ import type {
   Unsubscribe,
 } from './types.ts';
 import {
-  describeCallbackIssue,
   getWasmModule,
   hookWasmCallback,
   validateWasmCallbacks,
@@ -31,7 +31,7 @@ export type CreateUgInteropResult =
 /** Methods this module calls on `xtzApi` — every other member is deliberately left unaccessed. */
 interface XtzApiControls {
   requestPlaybackSecond(): void;
-  setGeneralVolume(volume: number): void;
+  setPartVolume(part: number, volume: number): void;
   setPlayPositionByTime(seconds: number): void;
 }
 
@@ -41,7 +41,7 @@ type GetXtzApiControlsResult =
 
 const XTZ_API_CONTROL_NAMES = [
   'requestPlaybackSecond',
-  'setGeneralVolume',
+  'setPartVolume',
   'setPlayPositionByTime',
 ] as const;
 
@@ -58,7 +58,10 @@ function getXtzApiControls(xtzApi: object): GetXtzApiControlsResult {
     };
   }
   const requestPlaybackSecond = record.requestPlaybackSecond as () => void;
-  const setGeneralVolume = record.setGeneralVolume as (volume: number) => void;
+  const setPartVolume = record.setPartVolume as (
+    part: number,
+    volume: number,
+  ) => void;
   const setPlayPositionByTime = record.setPlayPositionByTime as (
     seconds: number,
   ) => void;
@@ -66,7 +69,7 @@ function getXtzApiControls(xtzApi: object): GetXtzApiControlsResult {
     ok: true,
     controls: {
       requestPlaybackSecond: () => requestPlaybackSecond.call(xtzApi),
-      setGeneralVolume: (volume) => setGeneralVolume.call(xtzApi, volume),
+      setPartVolume: (part, volume) => setPartVolume.call(xtzApi, part, volume),
       setPlayPositionByTime: (seconds) =>
         setPlayPositionByTime.call(xtzApi, seconds),
     },
@@ -92,6 +95,41 @@ export interface CreateUgInteropOptions {
    * starts (block 3.5, round 2).
    */
   readonly presenceScheduler?: PollScheduler;
+  /**
+   * The part-roster bridge `part-roster-capture.ts` publishes on `window.__tabspotPartRoster`.
+   * Injectable for tests; defaults to reading that global, which is what a live `world: 'MAIN'`
+   * content script actually sees at attach time (decision 13's separate, earlier lifecycle).
+   */
+  readonly partRosterSource?: PartRosterBridge;
+}
+
+/**
+ * B2 (block 3F round 2): `window.__tabspotPartRoster` crosses the page's own `window`, so it is
+ * untrusted whatever wrote it — `declare global`'s typing does not survive that boundary at runtime.
+ * A present-but-malformed value is treated exactly like an absent one, through the same
+ * `mute-callback-unavailable` path, rather than being handed to `part-mute.ts` and acted on.
+ */
+function resolvePartRosterSource(
+  explicit: PartRosterBridge | undefined,
+  logger: Logger,
+): PartRosterBridge | undefined {
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  if (typeof window === 'undefined') {
+    return undefined;
+  }
+  const bridge = window.__tabspotPartRoster;
+  if (bridge === undefined) {
+    return undefined;
+  }
+  if (!isPartRosterBridge(bridge)) {
+    logger.warn(
+      'window.__tabspotPartRoster is present but not a valid PartRosterBridge (missing getRoster/expectOwnWrite/withdrawOwnWrite/onExternalChange); treating it as absent rather than acting on it',
+    );
+    return undefined;
+  }
+  return bridge;
 }
 
 export function createUgInterop(
@@ -133,13 +171,14 @@ export function createUgInterop(
   }
   const controls = controlsResult.controls;
 
-  // D1, decoupled (block 3.5, round 2): not attach-fatal — see REQUIRED_CALLBACK_NAMES's doc in
-  // xtz-hooks.ts for why. Computed once, from the module state at attach time; reported through
-  // onFailure on the presence probe below so a caller that subscribes right after construction still
-  // sees it.
-  const muteCallbackIssue = describeCallbackIssue(
-    wasmModule,
-    'onGeneralAudioStateChanged',
+  // D1, decoupled (block 3.5, round 2; re-pointed at 3.4's actual mechanism in block 3F): not
+  // attach-fatal — see xtz-hooks.ts's REQUIRED_CALLBACK_NAMES doc for why. Read once here so
+  // `partRosterSource === undefined` (bridge missing entirely) is distinguishable in `onFailure`'s
+  // reason from "bridge present, roster not yet captured" — the latter can still resolve on a later
+  // presence tick if attach() ran unusually early relative to onScoreLoaded.
+  const partRosterSource = resolvePartRosterSource(
+    options.partRosterSource,
+    logger,
   );
 
   const transportListeners = new Set<(state: PlaybackTransportState) => void>();
@@ -223,20 +262,48 @@ export function createUgInterop(
   }
 
   /**
-   * D1, decoupled: reports a missing/wrong-typed `onGeneralAudioStateChanged` through `onFailure`
-   * once the interop is alive, rather than at attach — so a caller that only subscribes after
-   * `createUgInterop` returns still sees it. Never resets: nothing in this module re-derives
-   * `wasmModule`, so once observed missing at attach time it stays missing for the interop's life.
+   * D1, decoupled: reports a missing part-roster bridge, or a bridge that has never captured a
+   * roster, through `onFailure` once the interop is alive, rather than at attach — so a caller that
+   * only subscribes after `createUgInterop` returns still sees it.
+   *
+   * **Does not reset on recovery (round 2, B3).** The round-1 code did, on the theory that the roster
+   * bridge races `onScoreLoaded` and can genuinely go from missing to present later. True, but the
+   * reset itself never mattered: `partRosterSource` is captured once at attach, so a bridge absent at
+   * attach stays absent for this interop's whole life, and `PartRosterTracker.getRoster()` is
+   * monotonic — once a baseline lands it never reverts to `undefined` — so this check can only ever
+   * transition unavailable → available, once, never back. Mutation-confirmed (block 3F round 1):
+   * deleting the reset left 233/233 green. Warns once, ever, for a condition that can only ever
+   * resolve one way.
+   *
+   * Guarded like `checkXtzApiReachable` (B2): a `getRoster()` that throws — a malformed bridge whose
+   * shape passed `isPartRosterBridge` but whose implementation does not behave — must not take the
+   * presence loop down with it, which is what `poll-loop.ts`'s "an onTick that throws stops the loop"
+   * would otherwise do to `xtz-api-unreachable` detection as well, since both checks share this tick.
    */
   function checkMuteCallbackAvailability(): void {
-    if (muteCallbackIssue === undefined || muteCallbackNotified) {
+    let roster: ReadonlyMap<number, number> | undefined;
+    try {
+      roster = partRosterSource?.getRoster();
+    } catch (error) {
+      logger.warn(
+        'mute-callback-unavailable probe threw reading the part-roster bridge; skipping this round rather than taking the presence loop down with it',
+        error,
+      );
       return;
     }
-    muteCallbackNotified = true;
-    notifyFailure({
-      kind: 'mute-callback-unavailable',
-      reason: `_xtzMainWasmModule has ${muteCallbackIssue}; muting is unavailable for this session`,
-    });
+    if (roster !== undefined) {
+      return;
+    }
+    if (!muteCallbackNotified) {
+      muteCallbackNotified = true;
+      notifyFailure({
+        kind: 'mute-callback-unavailable',
+        reason:
+          partRosterSource === undefined
+            ? 'window.__tabspotPartRoster is not present — the part-roster capture content script did not run before attach(); muting is unavailable for this session'
+            : 'no part roster has been captured yet (onScoreLoaded not observed for this page load); muting is unavailable until it is',
+      });
+    }
   }
 
   const presenceLoop = createPositionPollLoop({
@@ -441,34 +508,16 @@ export function createUgInterop(
     ['onPlaybackSecondResponse', wasmModule.onPlaybackSecondResponse],
   ]);
 
-  const muteController = createSynthMuteController(
+  const muteController = createPartMuteController(
     {
-      setGeneralVolume: controls.setGeneralVolume,
-      onGeneralAudioStateChanged(listener) {
-        // Blocker (block 3.5 round 3): when `muteCallbackIssue` is set, `onGeneralAudioStateChanged`
-        // is either absent or not a function on `wasmModule` — do NOT call `hookWasmCallback` in
-        // either case. Hooking a *missing* name would add a property `_xtzMainWasmModule` never
-        // defined to an object whose own doc (above) records the WASM function-pointer table looks
-        // names up dynamically at call time; hooking a *wrong-typed* one would have `dispose()`
-        // restore `undefined`, destroying UG's original value unrecoverably. Installing nothing
-        // leaves `wasmModule` exactly as attach() found it, at the cost of `mute()` never observing
-        // a volume — which it already refuses to act on (`synth-mute.ts`'s "no volume has ever been
-        // observed" guard), so the user is refused rather than stranded.
-        if (muteCallbackIssue !== undefined) {
-          return () => {};
-        }
-        return hookWasmCallback(
-          wasmModule,
-          'onGeneralAudioStateChanged',
-          (args) => {
-            const volume = args[0];
-            if (typeof volume === 'number' && Number.isFinite(volume)) {
-              listener(volume);
-            }
-          },
-          logger,
-        );
-      },
+      setPartVolume: controls.setPartVolume,
+      getRoster: () => partRosterSource?.getRoster(),
+      expectOwnWrite: (part, volume) =>
+        partRosterSource?.expectOwnWrite(part, volume),
+      withdrawOwnWrite: (part, volume) =>
+        partRosterSource?.withdrawOwnWrite(part, volume),
+      onExternalChange: (listener) =>
+        partRosterSource?.onExternalChange(listener) ?? (() => {}),
     },
     logger,
   );

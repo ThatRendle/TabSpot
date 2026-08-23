@@ -15,7 +15,9 @@ export type XtzCallbackName =
   | 'onPlaybackStatusChanged'
   | 'onPlaybackPositionChanged'
   | 'onPlaybackSecondResponse'
-  | 'onGeneralAudioStateChanged';
+  | 'onGeneralAudioStateChanged'
+  | 'onScoreLoaded'
+  | 'onPartAudioStateChanged';
 
 export type WasmModule = Record<string, unknown>;
 
@@ -43,12 +45,13 @@ export function getWasmModule(xtzApi: object): GetWasmModuleResult {
 
 /**
  * The three callbacks D1 hard-fails `attach()` over. `onGeneralAudioStateChanged` is deliberately
- * excluded (block 3.5, round 2 — Product Owner ruling): it feeds only `synth-mute.ts`'s muting, whose
- * mechanism (3.4) is currently refuted and being re-derived, so hard-failing the whole interop —
- * losing the two *confirmed*-live callbacks below with it — over a rename of the unconfirmed one is
- * spending the wrong half of the module's confidence. A missing or non-function
- * `onGeneralAudioStateChanged` is reported separately, non-fatally, through `onFailure` — see
- * `describeCallbackIssue`'s use in `create-ug-interop.ts`.
+ * excluded (block 3.5, round 2 — Product Owner ruling), and `create-ug-interop.ts` no longer hooks it
+ * at all: block 3F replaced the `setGeneralVolume` mechanism it fed with per-part muting
+ * (`part-mute.ts`), sourced from `onScoreLoaded`/`onPartAudioStateChanged` instead (see
+ * `part-roster-capture.ts`). Those two are also excluded from this fatal set, for the same reason: a
+ * missing or renamed roster listener costs 3.4's muting for the session, not the two *confirmed*-live
+ * callbacks below, and is reported separately, non-fatally, through `onFailure`
+ * (`mute-callback-unavailable`, `create-ug-interop.ts`).
  */
 const REQUIRED_CALLBACK_NAMES: readonly XtzCallbackName[] = [
   'onPlaybackStatusChanged',
