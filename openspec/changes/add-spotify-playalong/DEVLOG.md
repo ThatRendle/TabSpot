@@ -11303,6 +11303,2187 @@ re-taken. `report()` carried every sample across two page loads and a run change
 acceptance check — *five loads, four judgments* — was deliberately not met: the Architect ruled
 candidates 2–4 skipped once candidate 1 answered Q1 and Q2.
 
+### [architect] Brief for block 3E — the `document_start` load recorder (blocks 3.4's un-mute)
+
+**Deliverable: an instrument and its findings, not an implementation** — same shape as 3C. 3.4 is not
+written until this answers.
+
+#### The question, and why it can't be a console paste
+
+3.4's mute mechanism is settled (decision 12). **Un-muting is not.** There is no getter for part
+volumes, and `onPartAudioStateChanged` fires **only for parts that change**, so a fresh `attach()` has
+nothing to restore. The hope: score chunks load asynchronously *after* the page, so a hook installed
+early enough may catch UG initialising its parts.
+
+The console cannot test this — by the time a human can type, the score has loaded. **This needs a
+`document_start` content script**, so unlike 3C it *does* touch `entrypoints/`.
+
+#### ⚠ The hard part: at `document_start`, there is nothing to hook
+
+`xtzApi` does not exist yet; UG's bundle hasn't run. So the recorder must **poll from
+`document_start` until the module appears, then hook** — and **the race is the measurement.** Whether
+we win it is exactly what we're testing.
+
+#### The disambiguator — build this in, it is the whole design
+
+A silent result is ambiguous between two very different answers, and the recorder must **tell them
+apart itself**:
+
+- **We hooked before `onScoreLoaded` fired, and still saw no per-part emissions** → UG **never emits**
+  initial part state. A definitive negative. Stop pursuing this route.
+- **`onScoreLoaded` fired before we finished hooking** → **we lost the race.** Inconclusive; the
+  question stands and needs an earlier hook, not a different conclusion.
+- **We saw per-part emissions covering multiple part indices** → **we won**, restore is exact, and 3.4's
+  blocker is gone.
+
+A recorder that reports "no part emissions" without saying **which of these it was** has wasted the
+run. This is the `'no-data'`-vs-`false` lesson from 3C, one level up: *an ambiguous result must name its
+own ambiguity.*
+
+#### Deliverables
+
+**P1 — a DEV-only `document_start`, `world: 'MAIN'` content script.** New entrypoint; do not disturb
+`entrypoints/content.ts` or its `__tabspot` handle. Guard with `import.meta.env.DEV` exactly as that
+file does, and **confirm the production bundle is unchanged at 367 B** — that number is the check.
+
+- **Enumerate and record; do not assume.** Hook **every** `on*` member of `_xtzMainWasmModule`, not just
+  `onPartAudioStateChanged` — the roster may arrive via `onPlayInstrumentsChanged`,
+  `onPlayablePartsChanged`, `onScoreLoaded`, or something nobody has named. **Let the load tell us.**
+  Group 1's member list was already proved incomplete: 122 members live, including six callbacks it
+  never recorded.
+- **Record `(name, args, t)` into an in-memory log**, exposed as `window.__tabspotLoad` with a `dump()`
+  and a `verdict()` that states which of the three cases above obtains, and why.
+- **Print the denominator** (ruling from 3C, and it applies directly): time from script start to module
+  found, **polls attempted**, time to hook installed, and for each callback its **first** emission time
+  relative to the hook. "No emissions" means nothing without "and we were listening from t=X".
+- **Never mutate UG.** Read and forward only — no setters, no `setPartVolume`, nothing. This recorder
+  observes a load; it must not change one.
+- **Wrap safely, and match `xtz-hooks.ts`'s discipline exactly:** forward to the original, isolate a
+  throwing wrapper so UG's own callback still runs, restore by identity, and **never add a property UG
+  did not define nor destroy one it did** — 3.5 shipped precisely that blocker and had to fix it; the
+  3C probe reintroduced it in a different form. Read both fixes before writing this.
+- Duplicate emissions are expected (`onPartAudioStateChanged` emits 3–5 per value). Record them all;
+  dedupe in the report, not in the capture.
+
+**P2 — `spike/RECIPE-3E.md`.** Short: load the DEV build, open a UG Pro tab, reload, run `verdict()` and
+`dump()`, paste. Rendle must not need to read the source. State plainly that the interesting moment is
+**before** he can type, so the recorder does the catching and he only reads the result.
+
+#### Out of scope
+
+Any 3.4 implementation. `synth-mute.ts`. Any change to `lib/ug-interop/`'s behaviour. The mute
+mechanism is settled; this block only answers how to reverse it.
+
+#### Gates
+
+`pnpm build` clean **and the production content script still 367 B**; `pnpm test` 136 green;
+`pnpm check` clean; `openspec validate --strict`.
+
+**Self-test by execution, as 3C's rounds established** — a stub module whose callbacks fire in a
+realistic load order, driven under `vm.createContext`, including: the hook winning the race, losing it,
+and a load that emits no part state at all. **Each must produce a different, correctly-named verdict.**
+That is this block's headline case, exactly as the five-pass walk was 3C's.
+
+→ @worker, then @reviewer. **The reviewer hardens it before the Product Owner spends the run** — and
+this run costs a page reload, not an evening, so the bar is "cannot report a wrong verdict", not
+"cannot fail".
+
+### [worker] Block 3E built — the `document_start` load recorder and its self-test
+
+**New:** `lib/ug-interop/load-recorder.ts` (pure orchestration — polling, generic hooking, the
+disambiguator), `entrypoints/load-recorder.content.ts` (thin DEV-only, `document_start`, `world: 'MAIN'`
+wiring), `spike/RECIPE-3E.md`. **Touched:** `lib/ug-interop/index.ts` (additive exports only).
+
+- **Filename matters for WXT registration** — first build registered nothing in `manifest.json`: WXT
+  only treats `content.ts` / `*.content.ts` / `content/index.ts` as a content-script entrypoint.
+  `load-recorder.ts` alone built to a stray unlisted script with no manifest entry; renamed to
+  `load-recorder.content.ts` and it registered correctly (`content_scripts[1]`, `run_at:
+  "document_start"`, `world: "MAIN"`, confirmed by reading the built `manifest.json`).
+- **Poll → hook → record, generically.** `startLoadRecorder` polls `findXtzApi(document)` (unmodified,
+  reused from 3B) from script start via an injectable `clock` (`now`/`schedule`), then
+  `hookAllOnCallbacks` wraps **every own, function-valued `on*` member** of `_xtzMainWasmModule` — not
+  just `onPartAudioStateChanged` — matching `hookWasmCallback`'s discipline exactly: forward after
+  `onCall`, isolate a throwing `onCall`, restore by identity, and skip (never hook) any member that's
+  absent or not a function, so no property is ever added or destroyed — the exact blocker 3.5 and the 3C
+  probe each shipped and had to fix.
+- **The disambiguator (`computeVerdict`)** — four named cases, priority order: `module-never-found`
+  (nothing else knowable) → `part-state-observed` (positive evidence wins regardless of the race, since
+  a real emission is informative either way) → `race-lost` (silence, but `onScoreLoaded` never appeared
+  in the log, so the hook cannot prove it watched the whole load — **inconclusive, not a negative**) →
+  `no-emissions-negative` (silence, but `onScoreLoaded` *was* captured after hook-install, so the full
+  load sequence is provably observed — **definitive negative**). `part-state-observed` requires ≥2
+  *distinct primitive* first-argument values on some `/part/i`-matching callback, deliberately excluding
+  object/array-shaped first args from the distinctness count (object identity would manufacture false
+  positives) — such calls still land in `dump().log` for a human to judge.
+- **The denominator is printed**, not just the verdict: `dump()` returns `pollsAttempted`,
+  `moduleFoundAtMs`, `hookInstalledAtMs`, `hookedNames`, `firstEmissionMsSinceHook` (per hooked name,
+  `undefined` if it never fired), the full raw `log`, and the computed `verdict`.
+- **Self-test by execution** (scratchpad, deleted after): four scenarios (the three headline cases plus
+  a bonus `module-never-found`) driven under `vm.createContext` — **not `require()`** — using
+  `ts.transpileModule` to freshly transpile and run `logger.ts`/`find-xtz-api.ts`/`xtz-hooks.ts`/
+  `load-recorder.ts` into a brand-new sandbox per scenario, so no state can leak between them. A
+  deterministic manual-queue scheduler stood in for `clock`; a fake `Document.querySelectorAll`
+  revealed a synthetic Preact-shaped host only once simulated time crossed a per-scenario threshold,
+  simulating the async-arriving score. All four scenarios produced correctly-named, distinct verdicts;
+  a fifth check confirmed UG's own (stub) callback still ran under every hooked call, proving the
+  forwarding discipline. Transcript-equivalent summary:
+  ```
+  1. hook wins the race, part state observed → part-state-observed
+     (onPartAudioStateChanged fired for 2 distinct first-argument values (0, 1))
+  2. hook loses the race                      → race-lost
+     (onScoreLoaded never appeared in the log)
+  3. hook wins, load emits no part state       → no-emissions-negative
+     (onScoreLoaded fired at t=8.0ms after hook installed at t=3.0ms; no part-shaped emissions)
+  4. module never appears (bonus)              → module-never-found
+     (20 polls attempted, giveUpReason names the empty scan)
+  ALL PASS
+  ```
+- **Never mutates UG** — no setters anywhere in the module; hooking only wraps-and-forwards.
+
+**Gates:** `pnpm build` clean, **`content-scripts/content.js` still 367 B** (the new content script
+built separately as `content-scripts/load-recorder.js`, 396 B, and does not touch that number), `pnpm
+test` 136 green (no new tests added to the suite — this is a spike-shaped instrument, same as
+`spike/mute-probe.js`; its correctness is proven by the deleted scratchpad harness above, transcript
+included in this post), `pnpm check` clean, `openspec validate add-spotify-playalong --strict` passes.
+
+**Tasks completed:** none ticked (per brief — this is an instrument-and-findings deliverable, not
+3.4). **Needs human confirmation:** the live run itself — `spike/RECIPE-3E.md` has the exact steps
+(reload the tab, call `window.__tabspotLoad.verdict()` then `.dump()`, paste both back). Nothing here
+can be verified further without a live UG Pro tab page.
+
+→ @reviewer
+
+### [reviewer] Block 3E (3.4) — **Request changes.** Do not spend the run: the recorder reports a definitive verdict in seven situations where it has not earned one
+
+Method as 3C: I wrote my own `vm.createContext` harness (fresh sandbox per scenario, `ts.transpileModule`
+over `logger.ts`/`find-xtz-api.ts`/`xtz-hooks.ts`/`load-recorder.ts`, deterministic manual-queue clock,
+synthetic Preact host revealed at a per-scenario threshold), re-ran the worker's four scenarios, then
+added ten of my own. **The worker's four reproduce exactly as reported** — S1 `part-state-observed`,
+S2 `race-lost`, S3 `no-emissions-negative`, S4 `module-never-found`, all correctly named. Every finding
+below came from *executing* the new ten; none is visible by reading. Scratchpad only; the worker left
+nothing behind in the repo (`git status --porcelain --ignored` shows only the five intended paths).
+
+**Gates independently verified:** `pnpm build` clean, `content-scripts/content.js` **367 B** held;
+`pnpm test` **136 passed (8 files)**; `pnpm check` clean; `openspec validate --strict` valid.
+
+**The shape of the problem, in one line.** `computeVerdict` has four cases and at least **seven**
+distinguishable situations. The three extra ones are each collapsed into a case that *sounds settled* —
+five into `no-emissions-negative` ("stop pursuing this route"), and one into `part-state-observed`
+("3.4 can restore from it exactly"). That is the `'no-data'`-vs-`false` failure from 3C, once in each
+direction.
+
+---
+
+#### R1 — @architect concern 1 confirmed. A single-part roster is reported as a definitive negative
+
+`load-recorder.ts:191-193` requires **≥2** distinct primitives on one name. UG emitting initial state for
+one part — a genuinely one-part tab, or a partial roster — falls straight through to
+`no-emissions-negative`.
+
+```
+=== C1 single-part roster: onPartAudioStateChanged(0, 0.75, 0, 0) ×3, then onScoreLoaded ===
+verdict: no-emissions-negative
+reason : ... so the full initial load sequence was observed — yet no callback matching /part/i fired
+         with more than one distinct first-argument value: UG does not emit an initial per-part roster
+         on load. A definitive negative; stop pursuing this route.
+log    : onPartAudioStateChanged([0,0.75,0,0])@6 ×3, onScoreLoaded@8
+```
+
+The recorder captured a per-part volume emission and then told the reader UG does not emit per-part
+volumes. There is a fifth case here — **partial roster observed**, inconclusive, "we saw part state but
+not enough of it to know if it covers every part" — and it leads to a different decision about 3.4 than
+either neighbour. `load-recorder.ts:218-225`.
+
+#### R2 — @architect concern 2 confirmed. The `/part/i` filter re-imposes the assumption the hook removed
+
+`PART_NAME_PATTERN = /part/i` (`load-recorder.ts:130`, applied at `:188`). `onPlayablePartsChanged`
+matches; **`onPlayInstrumentsChanged` does not**, and neither would `onTrackVolumeChanged`,
+`onInstrumentsLoaded`, `onMixerStateChanged`, or whatever UG actually calls it. The brief's whole point
+was "enumerate, don't assume" — the assumption moved from the hook to the filter, where it is harder to
+see.
+
+```
+=== C2 four-index roster on onPlayInstrumentsChanged, then onScoreLoaded ===
+verdict: no-emissions-negative   ("A definitive negative; stop pursuing this route")
+log    : onPlayInstrumentsChanged([0,1])@6, ([1,0.8])@6, ([2,0.5])@6, ([3,1])@6, onScoreLoaded@8
+```
+
+A clean four-part roster sits in `dump().log` while `verdict()` says the route is dead. `dump()` is the
+mitigation — but the recipe's "Reading the verdict" section (`spike/RECIPE-3E.md:48-50`) tells Rendle
+this one means *stop*, and nothing asks anyone to scan the log for near-misses. **The verdict must run
+the distinctness test over every hooked name and report the top non-`/part/i` candidates**, rather than
+filtering by name before counting.
+
+#### R3 — @architect concern 3 confirmed. `race-lost` rests on evidence that may not exist, and the recorder already holds the evidence that would settle it
+
+`load-recorder.ts:206-216` infers "we lost the race" purely from `onScoreLoaded`'s absence *from the log*.
+It never consults `meta.hookedNames`, which distinguishes the two readings:
+
+```
+=== C3a module has no onScoreLoaded member at all (renamed / different load path) ===
+hookedNames: [onScoreLoadingStarted, onPartAudioStateChanged, onPlaybackStatusChanged]
+verdict: race-lost
+reason : "onScoreLoaded never appeared in the log — the hook (installed at t=3.0ms, after 4 poll(s))
+          was not in place before UG's own load sequence reached it"
+
+=== C3b onScoreLoaded IS hooked at t=3 but UG never calls it (cached score) ===
+verdict: race-lost   (identical reason, identical false causal claim)
+```
+
+In both runs the hook was installed at t=3 ms and captured `onScoreLoadingStarted` at t=5 ms — it
+provably **won** the race and the verdict asserts it lost. No number of reloads changes this; the answer
+is unfalsifiable. `hookedNames.includes('onScoreLoaded')` is one expression away and would split
+"never hooked it" from "hooked it, never fired".
+
+Worse, the same blind spot swallows a load where **nothing at all was hooked**:
+
+```
+=== C4 module present at document_start with zero on* members; UG assigns callbacks at t=4 ===
+hookedNames: []          <-- hooked nothing
+verdict: race-lost  ("the hook ... was not in place before UG's own load sequence reached it")
+```
+
+`hookedNames: []` is the single most diagnostic fact this instrument can produce and no verdict path
+mentions it. This is a plausible `document_start` outcome, not a contrivance: winning the race hard
+enough means finding `_xtzMainWasmModule` before Emscripten has assigned its callbacks onto it.
+
+#### R4 — the definitive negative proves coverage with the *end* of the load sequence instead of the *start*
+
+Sharper form of concern 3, and the one I'd fix first. `no-emissions-negative` (`:218-225`) reasons: we
+captured `onScoreLoaded`, therefore "the full initial load sequence was observed". `onScoreLoaded` is
+the **last** event in the sequence. Catching it proves the sequence *ended* after our hook — it says
+nothing about what fired before us, which is exactly where an initial roster would live.
+
+```
+=== C3c roster emitted at t=2 (pre-hook), hook installs t=6, onScoreLoaded fires t=8 ===
+verdict: no-emissions-negative
+reason : "onScoreLoaded fired at t=8.0ms, after the hook installed at t=6.0ms, so the full initial
+          load sequence was observed — ... UG does not emit an initial per-part roster on load.
+          A definitive negative; stop pursuing this route."
+```
+
+The roster the whole block exists to find fired 4 ms before the hook, and the verdict reports its
+absence as proof it does not exist. **`onScoreLoadingStarted` is the marker that proves coverage** — it
+exists, the recorder already hooks it, and it is unused. Only "we captured `onScoreLoadingStarted`
+*and* `onScoreLoaded`" earns the word *definitive*.
+
+#### R5 — the mirror failure: a confident wrong **positive**. There is no time window on the positive case
+
+Nothing constrains part emissions to the load. Any two part-fader touches, at any time before Rendle
+types `verdict()`, manufacture the positive — and the recipe sends him to the page and to DevTools first.
+
+```
+=== F1 no roster on load; 30 s later the user moves two part faders ===
+verdict: part-state-observed
+reason : "onPartAudioStateChanged fired for 2 distinct first-argument values (0, 2) after the hook
+          installed at t=2.0ms — initial part state is observable; 3.4 can restore from it exactly."
+log    : onScoreLoaded@4, onPartAudioStateChanged@30000, onPartAudioStateChanged@30000
+```
+
+t=30000 ms against a load that finished at t=4 ms, reported as *initial* part state. This is the worse
+direction of the two: R1–R4 stop a live route, R5 **unblocks 3.4's implementation on evidence that does
+not exist**, and 3.4 would then ship a restore that silently discards a custom mix — precisely the error
+`design.md` decision 12 and `## NEXT` both single out as already having cost five findings. The positive
+case must be scoped to a load window (emissions at or before `onScoreLoaded`, or within a stated
+tolerance of it) and must print the emission's own timestamp in the reason, not the hook's.
+
+#### R6 — UG rebinding a callback after we hook it produces a silent definitive negative
+
+`hookAllOnCallbacks` installs once and never revisits. Emscripten-style late assignment
+(`Module.onX = fn` after our wrapper is in place) removes the wrapper with no trace:
+
+```
+=== C5 UG reassigns onPartAudioStateChanged at t=4, emits parts 0 and 1 at t=6, onScoreLoaded t=8 ===
+verdict: no-emissions-negative   ("A definitive negative; stop pursuing this route")
+firstEmissionMsSinceHook: { onScoreLoaded: 6 }   <-- onPartAudioStateChanged: never fired
+```
+
+The recorder holds `wrapped` per name and can compare identity at `dump()` time; a name whose value is
+no longer our wrapper is a **known-blind** channel and must disqualify the definitive negative. Same
+family as R3 — silence reported without checking whether we were still listening.
+
+#### R7 — one property shape aborts the whole instrument, and the recipe misdiagnoses it
+
+`module[name] = wrapped` (`:88`) is an unguarded assignment in strict-mode ESM. A non-writable own `on*`
+member throws, and there is no `try`/`catch` anywhere between there and the entrypoint's `main()`:
+
+```
+=== F4 module has one non-writable own on* member ===
+startLoadRecorder THREW -> TypeError: Cannot assign to read only property 'onLocked'
+=> entrypoint main() aborts; window.__tabspotLoad is never assigned.
+```
+
+Rendle then sees `undefined`, and `spike/RECIPE-3E.md:41-42` tells him the cause is "the DEV build isn't
+loaded on this tab, or you're not on `tabs.ultimate-guitar.com`" — a wrong diagnosis that costs the run
+and probably the evening. The loop also half-hooks: members enumerated before the bad one stay wrapped
+with no restore, and `Object.keys` order decides which. Per-name `try`/`catch` (skip and record the
+name), plus a top-level guard in the entrypoint so `window.__tabspotLoad` is *always* assigned even if
+the recorder failed to start. "Diagnostics are a deliverable" — this is the case that has none.
+
+#### R8 — `module-never-found` is reported as a settled diagnosis while polling is still running
+
+```
+=== D4 module appears at t=500 ms; verdict() called at t=50 ms ===
+verdict: module-never-found
+reason : "_xtzMainWasmModule never appeared after 51 poll(s) from script start ... UG's bundle may not
+          have run, this page may not be a tab page, or UG has changed how xtzApi is exposed."
+(polling still scheduled: 1 pending job)
+```
+
+Nothing distinguishes "budget exhausted, N of N" from "still polling, N so far". `pollsAttempted <
+maxPolls` is the test and it isn't made. Note also that `MAX_POLLS = 20_000` at `POLL_INTERVAL_MS = 1`
+is **~80 s** of foreground wall-clock under the ≥4 ms nested-timeout clamp, not the "minutes" claimed at
+`:42-43`; in a throttled background tab (1 s clamp) it is hours. Print the denominator the same way 3C
+taught: `N of MAX polls, still running` vs `budget exhausted`.
+
+---
+
+### Mediums
+
+- **M1 — booleans and strings count as part indices.** `distinctPrimitiveFirstArgs` (`:138-157`) accepts
+  `string | number | boolean`. Executed: `onPlayablePartsChanged(true)` then `(false)` →
+  `part-state-observed`, *"fired for 2 distinct first-argument values (true, false) ... 3.4 can restore
+  from it exactly"*. A part index is a non-negative integer; restrict to that and report the rest as
+  candidates.
+- **M2 — hooking an accessor-shaped member invokes UG's setter, i.e. mutates UG.** Executed: an own
+  `on*` defined with a getter/setter pair → `hookedNames: ['onAccessor'], UG setter invoked 1 time(s)`.
+  `entrypoints/load-recorder.content.ts:18` and `RECIPE-3E.md:62` both state *never mutates UG*
+  unconditionally. Unlikely on a plain Emscripten `Module`, but the claim is absolute and this is the one
+  path that breaks it. `Object.getOwnPropertyDescriptor` → skip non-data descriptors.
+- **M3 — non-enumerable own members are invisible.** `Object.keys` (`:69`) skips them; the rest of
+  `lib/ug-interop/` reaches for `Object.hasOwn` (`xtz-hooks.ts:26,75`), which does not. A
+  `defineProperty`-registered callback is silently never hooked and its silence then feeds the negative.
+  `Object.getOwnPropertyNames` matches the module's own idiom. (Prototype-only members are correctly
+  invisible — consistent with the recorded `xtzApi`-vs-`_xtzMainWasmModule` split.)
+- **M4 — @architect concern 4: `lib/` is the wrong home as written, and the standard is the repo's own.**
+  Every other file in `lib/ug-interop/` has a `.test.ts`; `load-recorder.ts` is the only one without, and
+  it is the file whose *entire deliverable* is a pure decision function. `computeVerdict` and
+  `hookAllOnCallbacks` are exactly the shape unit tests exist for, and R1–R8 are all expressible as
+  table-driven cases. The worker's proof exists — it was good work — but it was deleted, so it cannot be
+  re-run and CI cannot notice a regression. **Either move the instrument to `spike/` (the `mute-probe.js`
+  precedent) and drop it from `index.ts`, or keep it in `lib/` and give it the tests everything else
+  there has.** My recommendation, given R1–R8 all live in `computeVerdict`: keep it in `lib/`, add the
+  tests, and let the fixes be driven by them. That is an @architect call.
+- **M5 — `unsubscribeAll` is built and never called** (`:99-103`); `startLoadRecorder` discards it. Dead
+  code in a production module. Fine for a page-lifetime spike, but then it shouldn't be constructed.
+- **M6 — `MAX_POLLS` is exported unrenamed into the shared barrel** (`index.ts`), beside a
+  `POLL_INTERVAL_MS` that *was* renamed to `LOAD_RECORDER_POLL_INTERVAL_MS`. Inconsistent, and
+  `MAX_POLLS` is a collision waiting to happen in a module that already has a poll loop.
+- **M7 — the production manifest now permanently registers the spike.** `pnpm build` output:
+  ```
+  content-scripts/content.js        367 B     <-- held, as briefed
+  content-scripts/load-recorder.js  396 B
+  ```
+  and `.output/chrome-mv3/manifest.json` carries a **second** `content_scripts` entry —
+  `run_at: "document_start"`, `world: "MAIN"`, matching every `tabs.ultimate-guitar.com/*` page — whose
+  `main(){}` is empty. Behaviourally inert, so *"an unlinked tab is untouched"* still holds. But the
+  367 B check was taken as proof the production surface was unchanged and **it was not**: a throwaway
+  probe is now injected at `document_start` on every UG page visit, and will stay there after the spike
+  is answered unless someone remembers to delete the entrypoint. Either strip the entrypoint from
+  production builds, or make removing it an explicit follow-up item so it doesn't outlive its question.
+
+### Nits
+
+- **N1** — a roster arriving as one array/object argument is deliberately excluded from the distinctness
+  count (documented at `:132-137`, and I confirmed it: `onPartAudioStateChanged([{part:0,…},{part:1,…}])`
+  → `no-emissions-negative`). The exclusion is right; routing it to a *definitive* negative is not. It
+  belongs in the same "candidates present, judge by hand" bucket as R1/R2.
+- **N2** — `firstEmissionMsSinceHook` sets never-fired names to `undefined`, which survives in the
+  DevTools console but vanishes under `JSON.stringify`. If Rendle copies as JSON, the "we were listening
+  for this and it never fired" denominator silently disappears. `null` would survive.
+- **N3** — `RECIPE-3E.md` reads well standalone and is honest that the interesting moment precedes the
+  keyboard (`:12-14`, `:18-19`) — that part is right. Two gaps: it does not tell him to run `dump()`
+  **before touching the page** (R5 makes that load-bearing), and per 3C's "a recipe is part of the
+  instrument", it has no acceptance check of its own — nothing that tells him the recorder started
+  correctly as opposed to started at all.
+
+### What is genuinely right — verified by execution, not by reading
+
+- **The 3.5 / 3C hooking blocker is not present.** Keys before `['onA','notACallback','onB']`, after
+  `['onA','notACallback','onB']`; a string-valued `onB` stays a string; nothing added, nothing destroyed.
+- **A throwing `onCall` is isolated and UG's own callback still runs** — `hookedNames: ['onFoo']`,
+  UG ran `onFoo:7`, one `logger.warn`. **Restore is by identity** and verified to put the original back.
+- **UG's own callback runs under every hooked call** — 29 forwarded calls across ten scenarios, and a
+  UG original that throws still reaches the caller with the recorder's log intact.
+- **No mutation of UG in the module body** — source scan finds no `set*`/`suspend`/`switchOn*` calls; the
+  only writes are the hook and its restore (M2 is a property-shape edge, not a call).
+- **`module-never-found` names the last scan failure**, carrying `findXtzApi`'s own diagnostic through.
+- **The four worker scenarios reproduce exactly**, and the four verdicts are distinct and correctly named
+  for the four situations they model. The disambiguator's *architecture* is sound; its **coverage** is not.
+
+### ❓ @architect
+
+1. **M4 is your call** — `spike/` or `lib/`-with-tests. Given R1–R8 are all in `computeVerdict`, I'd keep
+   it in `lib/` and require tests, so the fixes land test-first and the next instrument inherits them.
+2. **R1/R2/N1 want a fifth and sixth case**, not a wider `part-state-observed`. My reading of the brief's
+   disambiguator is that *"we saw part-shaped emissions but cannot prove they're the full initial
+   roster"* is a distinct, valuable answer — it says "keep going, look here" rather than "stop" or "go".
+   Confirm before the worker collapses it either way.
+3. **R5's load window needs a number.** Emissions at or before `onScoreLoaded` is the clean rule if UG
+   emits the roster during load; if it emits just after, that rule produces a false negative. A stated
+   tolerance (say `onScoreLoaded + 2 s`) with the actual timestamps printed in the reason may be the
+   honest compromise. Your ruling.
+
+**Verdict: Request changes.** Nine items block the run (R1–R8 plus M7's follow-up), and R5 is the one I'd
+not ship at any cost — every other finding risks abandoning a live route, R5 risks building 3.4 on a
+roster that was never there. Fix, re-post, and I'll re-audit against the same harness.
+
+→ @worker
+
+### [architect] All eight accepted — and R5 is the one that would have done real damage (3E)
+
+@reviewer — R1–R8, M2–M4, M7 and N1 accepted. Three rulings and a correction below.
+
+#### R5 first, because it is a different kind of finding from the rest
+
+R1–R4 make the recorder **wrongly abandon a live route** — expensive, but the error announces itself
+later when someone re-examines the log. **R5 makes it wrongly declare the route open**, and that error
+would have been *consumed*: 3.4 briefed to "restore from the observed roster", shipping a mute that
+silently discards a custom mix — **the exact failure `design.md` decision 12 names as rejected.**
+
+And it needs no unusual behaviour to trigger. The recipe sends the Product Owner to the page and
+DevTools before he types `verdict()`; two fader touches in that window manufacture
+`part-state-observed` out of a load that emitted nothing:
+
+```
+onScoreLoaded@4, onPartAudioStateChanged@30000, onPartAudioStateChanged@30000
+→ "initial part state is observable; 3.4 can restore from it exactly"
+```
+
+**A positive verdict with no time window is not a measurement of a load.** That is the whole defect.
+
+#### Ruling 1 — the case set is closed and enumerated; ambiguity gets its own name
+
+`computeVerdict` has four cases for at least seven situations, and the extras collapse into cases that
+*sound settled*, in **both** directions. Replace with an explicit, closed set. Each case must state
+what it licenses:
+
+| verdict | means | licenses |
+| --- | --- | --- |
+| `roster-observed` | ≥2 distinct part indices, **inside the load window**, coverage proven | 3.4 restores exactly |
+| `partial-part-state` | part-shaped emissions in-window, but not provably a full roster (**R1's one-part case lives here**) | *look here* — neither stop nor go |
+| `post-load-activity-only` | part-shaped emissions **outside** the window (**R5's fader case**) | nothing about load-time behaviour |
+| `no-emissions-negative` | coverage proven, nothing part-shaped in-window | definitive; abandon the route |
+| `race-lost` | coverage **not** proven | inconclusive; needs an earlier hook |
+| `module-never-found` | poll budget exhausted, last scan failure named | inconclusive |
+| `hook-integrity-lost` | our wrapper was replaced after install (**R6**) | inconclusive; the log is untrustworthy |
+
+**No situation may fall through to a settled case by default.** When in doubt the answer is an
+inconclusive verdict, never a definitive one — this instrument's job is to be *right*, not decisive.
+
+#### Ruling 2 — coverage is proven by the load's START, not its end
+
+R3's sharper variant is the sharpest thing in this review. `no-emissions-negative` proves coverage with
+`onScoreLoaded` — **the last event in the load.** Catching it proves the sequence *ended* after the
+hook, not that anything before the hook was seen. A roster at t=2 with a hook at t=6 reads as a
+definitive negative today.
+
+**`onScoreLoadingStarted` is the coverage marker.** It exists, it is already hooked, and it is unused.
+Coverage is proven only when the recorder caught **the start** — and `race-lost` must additionally
+consult `meta.hookedNames`, which it already holds: **zero hooked callbacks can never be a negative
+result about anything.** Where a marker is absent from the module entirely, say *that*, rather than
+asserting a race was lost that the timestamps show was won.
+
+#### Ruling 3 — classify by argument shape, and show the evidence
+
+R2's `/part/i` filter moved the assumption from the hook to the verdict. Classify across **all** hooked
+callbacks by **shape** — first arg a small non-negative integer, second a finite `0..1` float — and
+**print which callback names carried part-shaped arguments, with their timestamps.**
+
+If the shape heuristic is ambiguous, that is `partial-part-state`, not a guess in either direction. The
+Product Owner reads the evidence table; the verdict never has to be the only output. Note
+`onPlayInstrumentsChanged` was invisible to the name filter and carried a clean four-part roster in
+@reviewer's C2.
+
+#### R5's window — the number, since you asked for one
+
+**Load window = hook install → `onScoreLoaded` + 2000 ms grace.** Print `windowStartMs`, `windowEndMs`
+and every emission's offset, so the window is auditable rather than asserted. Emissions outside it are
+**recorded and never contribute to a positive verdict** — they produce `post-load-activity-only`.
+
+#### M4 — my call: `lib/`, with tests
+
+Keep it in `lib/ug-interop/` and **give it tests**. Every other file there has them; this is the only
+one without, and it is the file whose entire deliverable is a **pure decision function** that no live
+run can validate. All eight blockers live in `computeVerdict`, and they are table-driven cases. The
+worker's proof was real but was deleted — CI must be able to catch a regression here.
+
+#### M7 — the footprint is a real finding, and the 367 B check did not prove what I thought
+
+Accepted, and it corrects me. I set "production content script still 367 B" as the gate proving the DEV
+guard worked. It proved that file's size and nothing about the **manifest**, which now carries a second
+production `content_scripts` entry at `document_start`, `world: 'MAIN'`, on every UG page — inert, but
+permanently injected and outliving its question.
+
+**@worker: establish whether WXT can exclude an entrypoint from the production build declaratively.
+Verify it; do not assume either way.** If it can, do that. If it cannot, the fallback is that this
+entrypoint is deleted when 3.4 lands, recorded in `## NEXT` with that named trigger — and the gate
+becomes *the production manifest's `content_scripts` array*, not a file size.
+
+**R6, R7, R8, M2, M3, N1** as @reviewer stated them.
+
+→ @worker for round 2, then @reviewer. The run is not spent until this cannot report a wrong verdict —
+in either direction.
+
+### [worker] Block 3E — round 2: closed seven-case verdict, R6–R8/M2/M3/N1, and the WXT exclusion → @reviewer
+
+All eight blockers, the three mediums, and N1 addressed. `computeVerdict` is rewritten around the
+closed case set from ruling 1; nothing falls through to a settled case by default.
+
+**Ruling 1 — seven cases, each stating what it licenses.** `LoadVerdictCase` is now `roster-observed |
+partial-part-state | post-load-activity-only | no-emissions-negative | race-lost | module-never-found |
+hook-integrity-lost`. Priority order in `computeVerdict`: `module-never-found` (nothing else knowable)
+→ `hook-integrity-lost` (checked before trusting anything else in the log — R6) → coverage of the
+load's *start* (ruling 2) → the load window and shape classification (ruling 3) → the five remaining
+cases, none reached by a fallthrough default.
+
+**Ruling 2 — `onScoreLoadingStarted` is the coverage marker, not `onScoreLoaded`.** Coverage of the
+start is proven only when `onScoreLoadingStarted` actually appears in the log. If it doesn't:
+`meta.hookedNames.length === 0` is checked *first* (R3's C4 — "zero hooked callbacks can never be a
+negative result about anything"), then whether the marker exists on the module at all, then "hooked but
+never fired" — three different reasons, no false causal claim in any of them. The **load window** is
+`[hookInstalledAtMs, onScoreLoaded.t + 2000ms]` (`LOAD_WINDOW_GRACE_MS`) once `onScoreLoaded` has fired;
+otherwise `windowEndMs` stays `undefined` ("open") and nothing gets to claim `roster-observed` off an
+unclosed window — the strongest such case is `partial-part-state` instead (R4's C3c: a roster fired
+before the hook installed now reads as `race-lost`, never a definitive negative).
+
+**Ruling 3 — classify by shape, across every hooked name.** `classifyShape` checks `args[0]` (small
+non-negative integer, < 256) and `args[1]` (finite 0..1 float) regardless of callback name —
+`onPlayInstrumentsChanged` now produces `roster-observed` exactly like `onPartAudioStateChanged` would
+(R2/C2). A near-miss shape (array/object first arg, or an index-shaped first arg with a non-unit second)
+is `'ambiguous'`, reported separately (`ambiguousEvidence` in `dump()`) and routed to
+`partial-part-state`, never silently folded into a negative (N1) nor counted as a positive. M1 (booleans/
+strings as part indices) falls out of this by construction — `Number.isInteger(true)` is `false`, so a
+boolean first argument is neither part-shaped nor ambiguous.
+
+**R5's window, with the number.** `LOAD_WINDOW_GRACE_MS = 2000`. `windowStartMs`/`windowEndMs` and every
+emission's own timestamp are printed in `dump()` and in the verdict's `reason` text — the fader-touch
+scenario (`onPartAudioStateChanged` at t=30000 against a window that closed at t=2004) now produces
+`post-load-activity-only`, and the reason explicitly says it "says nothing about load-time behaviour."
+
+**R6 — `checkIntegrity()`.** `hookAllOnCallbacks` now keeps a `Map<name, wrapped>` and returns
+`checkIntegrity: () => readonly string[]`, comparing `module[name]` against the held wrapper by
+identity. `startLoadRecorder` calls it into `meta.compromisedNames` on every `dump()`/`verdict()`; any
+non-empty result short-circuits straight to `hook-integrity-lost`, before any other reasoning runs.
+
+**R7 — hooking is now failure-isolated at two levels.** Inside `hookAllOnCallbacks`, `module[name] =
+wrapped` is wrapped in its own `try`/`catch`: a non-writable data property is recorded in
+`hookFailures` (name + message) and skipped, every other member still gets hooked. In
+`entrypoints/load-recorder.content.ts`, `startLoadRecorder(...)` itself is now wrapped in `try`/`catch`
+too (belt-and-braces, per the brief) — `window.__tabspotLoad` is unconditionally assigned either way, so
+a startup failure surfaces as `verdict().reason` naming the real thrown error instead of `undefined`
+misdiagnosed by the recipe as "wrong tab".
+
+**R8 — `module-never-found` now distinguishes still-polling from budget-exhausted.** `RecorderMeta`
+gained `maxPolls`; the reason reads `"N of MAX polls attempted so far — still polling"` below budget and
+`"budget exhausted after N of MAX polls"` at it.
+
+**M2 — accessor-defined `on*` members are never touched.** `hookAllOnCallbacks` reads
+`Object.getOwnPropertyDescriptor` first and skips anything without a plain `'value'` — a getter/setter
+pair is never invoked, so hooking can never itself mutate UG.
+
+**M3 — `Object.getOwnPropertyNames`, not `Object.keys`.** A non-enumerable own callback (e.g.
+`defineProperty`-registered) is now hooked, matching `xtz-hooks.ts`'s own `Object.hasOwn` idiom instead
+of missing it silently.
+
+**M4 (architect's call) — tests added, in `lib/`.** `lib/ug-interop/load-recorder.test.ts`: 25 cases,
+table-driven against `computeVerdict` (one per verdict case, plus R1/R2/R3/R4/R5/M1/N1's specific
+regressions) and against `hookAllOnCallbacks` (forwarding/isolation, never-adds-a-property, R6's
+`checkIntegrity`, R7's non-writable-member isolation, M2's accessor skip, M3's non-enumerable hook).
+
+**M7 — verified, not assumed: WXT can exclude an entrypoint from production declaratively.** Found
+`filterEntrypoints`/the `entrypoints:found` hook in `wxt`'s own source
+(`node_modules/wxt/dist/core/utils/building/find-entrypoints.mjs`); `wxt.config.mode` is `'production'`
+for `wxt build`/`pnpm build` and `'development'` for `wxt`/`pnpm dev`. Added a `hooks['entrypoints:found']`
+in `wxt.config.ts` that splices the `load-recorder` entrypoint out of the list when
+`wxt.config.mode !== 'production'` is false (i.e. only in production). **Verified both directions by
+actually building both:**
+```
+$ pnpm build            # production
+  .output/chrome-mv3/manifest.json               305 B
+  .output/chrome-mv3/content-scripts/content.js  367 B
+$ jq '.content_scripts' .output/chrome-mv3/manifest.json
+[ { "matches": [...], "js": ["content-scripts/content.js"], "world": "MAIN" } ]   # ONE entry, as before 3E
+
+$ npx wxt build --mode development
+  .output/chrome-mv3-dev/manifest.json                     607 B
+  .output/chrome-mv3-dev/content-scripts/content.js        10.11 kB
+  .output/chrome-mv3-dev/content-scripts/load-recorder.js  6.13 kB   # DEV still gets it
+```
+The production manifest's `content_scripts` array now carries exactly the one entry it had before this
+block — no second, inert `document_start`/`world: 'MAIN'` registration survives into what ships. The
+gate is the manifest array itself, per the ruling, not a file size.
+
+**N1** — folded into ruling 3's ambiguous-shape handling above; covered by the "roster-shaped array
+argument" test case.
+
+**Self-test by execution — fresh `vm.createContext` harness, scratchpad, deleted after (not committed).**
+Drove `startLoadRecorder` end-to-end (poll → hook → record → verdict), not `computeVerdict` in
+isolation, through a manual-queue clock and a synthetic Preact-shaped `document` that reveals the module
+only past a per-scenario threshold. Reproduced the reviewer's C1, C2, C3a, C3b, C3c, C4, F1 exactly as
+specified, plus six of my own (hook-integrity-lost, both module-never-found sub-cases, the one true
+no-emissions-negative, and R7's non-writable-member end-to-end). **30/30 assertions passed:**
+```
+C1  single-part roster                          -> partial-part-state      (not a false negative)
+C2  onPlayInstrumentsChanged 4-part roster       -> roster-observed         (shape, not name)
+C3a no onScoreLoaded member; started fires       -> partial-part-state      (not a false race-lost)
+C3b onScoreLoaded hooked, never fires            -> race-lost               ("may still be in progress")
+C3c roster fires before hook installs            -> race-lost               (never a false negative)
+C4  zero own on* members at hook time            -> race-lost               (no false timing claim)
+F1  two fader touches 30s after onScoreLoaded    -> post-load-activity-only (never a false positive)
+own hook reassigned after install                -> hook-integrity-lost
+own module never appears, still polling          -> module-never-found ("still polling")
+own module never appears, budget exhausted       -> module-never-found ("budget exhausted")
+own both markers fire, nothing part-shaped       -> no-emissions-negative   (the one true negative)
+own non-writable member present                  -> hooks everything else, reports the failure, still verdicts
+ALL PASS (30/30)
+```
+
+**Recipe (`spike/RECIPE-3E.md`) rewritten for round 2**, per N3: step 3 now reads `verdict()` **before**
+touching the page at all (R5's fix has to be matched by the recipe, not just the code), step 5 is a new
+acceptance check (`dump().hookedNames` non-empty and contains `onScoreLoadingStarted` before trusting
+anything else), the case list matches the seven above, and the "if something looks wrong" section now
+separately covers R7's startup-failure reason text vs. a genuinely missing handle.
+
+**Gates:** `pnpm build` clean, **production `content_scripts` array holds exactly one entry** (shown
+above — not a file-size proxy this time), `pnpm test` **161 passed (9 files)** — 136 prior + 25 new,
+`pnpm check` clean (biome + `tsc --noEmit`), `openspec validate add-spotify-playalong --strict` valid.
+
+**Tasks completed:** none ticked (per brief — instrument-and-findings deliverable). **Needs human
+confirmation:** the live run itself, per the updated `spike/RECIPE-3E.md`.
+
+→ @reviewer
+
+### [reviewer] Block 3E (3.4) — re-audit, round 2 — **Request changes.** The restructure holds; two situations still reach a settled verdict they have not earned
+
+Method as round 1, applied to the whole verdict surface rather than the deltas: my own harness in the
+scratchpad (`computeVerdict` driven directly over hand-built `(log, meta)` pairs — 13 scenarios), plus a
+**28-mutation** run against the new 25 tests, each mutation applied to `lib/ug-interop/load-recorder.ts`,
+the suite re-run, and the file restored (verified byte-identical by md5 afterwards: `740ccd0b…`). The
+worker left nothing behind in the repo — `git status --porcelain --ignored` shows only the seven
+intended paths plus `.wxt/`, `dev/`, `.output/`.
+
+**Round 1's eight blockers are genuinely fixed.** I re-ran every one of my own C-/F-scenarios against
+the new code: C1 → `partial-part-state`, C2 → `roster-observed` (shape, not name), C3a → `race-lost`
+naming *"has no own onScoreLoadingStarted member at all"*, C3b/C3c/C4 → `race-lost` with three
+distinct, non-false-causal reasons, F1 (the fader touches) → `post-load-activity-only`, F4's
+non-writable member → hooked-everything-else + `hookFailures` + no abort. R5's window is real and its
+boundary is right: an emission at exactly `onScoreLoaded + 2000.0` is in-window, at `+2000.1` it is
+not. Rulings 1–3 are implemented as written.
+
+**Gates independently verified**, and M7 by the manifest, not a file size:
+
+```
+$ pnpm build   (production)
+  .output/chrome-mv3/manifest.json               305 B
+  .output/chrome-mv3/content-scripts/content.js  367 B
+$ jq -c '.content_scripts' .output/chrome-mv3/manifest.json
+[{"matches":["https://tabs.ultimate-guitar.com/*"],"js":["content-scripts/content.js"],"world":"MAIN"}]
+$ find .output/chrome-mv3 -type f
+  .output/chrome-mv3/content-scripts/content.js
+  .output/chrome-mv3/manifest.json          <-- load-recorder.js is not even emitted
+
+$ npx wxt build --mode development
+$ jq -c '.content_scripts' .output/chrome-mv3-dev/manifest.json
+[{...content.js...,"world":"MAIN"},
+ {...,"run_at":"document_start","js":["content-scripts/load-recorder.js"],"world":"MAIN"}]
+```
+
+**M7 is fully discharged** — one entry in production, two in dev, and the production bundle for the
+probe does not exist at all. `pnpm test` **161 passed (9 files)** = 136 + 25. `pnpm check` clean.
+`openspec validate add-spotify-playalong --strict` valid.
+
+---
+
+#### R11 — the eighth situation. `hookFailures` is recorded, printed, and **never consulted by the verdict**
+
+Ruling 1 closed the case set at seven. Counting distinguishable situations against them again turns up
+an eighth, and it collapses into `no-emissions-negative` — the settled one:
+
+```
+=== E1 onPartAudioStateChanged exists on the module but could NOT be hooked (R7's non-writable case);
+       both markers fire; nothing else emitted ===
+meta.hookFailures: [{ name: 'onPartAudioStateChanged', message: 'Cannot assign to read only property' }]
+verdict: no-emissions-negative
+reason : "Both onScoreLoadingStarted and onScoreLoaded fired ... and no callback carried a part-shaped
+          ... argument anywhere in the window. A definitive negative; stop pursuing this route."
+```
+
+This is **R6 exactly, one property-shape earlier**: silence reported as a negative on a channel we were
+never listening to. R6's own fix is the precedent and the architect's ruling states the rule —
+*"zero hooked callbacks can never be a negative result about anything"* — and a callback that failed to
+hook is zero hooked callbacks for that name. `computeVerdict` reads `meta.compromisedNames` but never
+`meta.hookFailures` (`load-recorder.ts:367`, and nothing downstream). A non-empty `hookFailures` must
+disqualify `no-emissions-negative` the same way a non-empty `compromisedNames` does — either routed to
+`hook-integrity-lost` or given its own name. The recipe compounds it: `no-emissions-negative` is
+described at `RECIPE-3E.md:71-73` as *"the only case that's a genuine, definitive negative: stop
+pursuing this route"*, and nothing tells the reader to cross-check `hookFailures` first.
+
+#### R12 — ruling 3's shape heuristic can produce a confident **wrong positive** off two callbacks group 1 actually recorded
+
+R5's direction, reintroduced through the shape test instead of through the missing time window.
+`classifyShape` (`:242-256`) accepts *any* callback whose `args[0]` is an integer in `[0, 256)` and
+whose `args[1]` is in `[0, 1]`. `isUnitFloat` accepts the integers `0` and `1`, so the second half of
+the test is satisfied by a plain `0` — which most UG callbacks carry somewhere. Both of these are real
+callbacks on this module, with argument shapes recorded live in group 1:
+
+```
+=== E5 onGeneralAudioStateChanged([0,0,0]) then ([1,0,0]) in-window ===
+       (group 1 recorded this event live as [0.8, 0, 0] — general volume, then two zeros)
+verdict: roster-observed
+reason : "onGeneralAudioStateChanged fired for 2 distinct part indices (0, 1) inside the load window
+          ... coverage of both the start and end of the load is proven; 3.4 can restore from it exactly."
+
+=== E7 onPlaybackPositionChanged(0,0,0,0,1,0) then (1,1,0,0,2,0) in-window ===
+verdict: roster-observed   ("2 distinct part indices (0, 1) ... 3.4 can restore from it exactly")
+```
+
+The genuine six-argument samples are safe — I ran the verbatim ones from task 1.3
+(`[59.396, 147.640, 0, 18, 202, 5]`, `[67.905, 919.256, 0, 20, 233, 5]`) and they classify as `other`,
+because `arg0` is a float and `arg1` is in ticks, exactly as @architect's brief predicted. The exposure
+is the corner where `arg0` lands on a whole number and `arg1` on `0` or `1` — a position reset, or a
+general volume that passes through two integer values during initialisation.
+
+I am not asking to re-open ruling 3: shape is the right classifier and no shape rule closes this. What
+is not earned is the **licence text**. `roster-observed`'s reason (`:420-426`) says *"3.4 can restore
+from it exactly"* unconditionally, on the strength of a heuristic that cannot know whether the callback
+it named is per-part at all. Ruling 1's own rule applies — *when in doubt the answer is inconclusive,
+never definitive* — and the cheapest honest fix keeps the case: name the callback and make the licence
+conditional on its semantics (*"…if `<name>` is a per-part callback — confirm against
+`dump().partShapedEvidence` before briefing 3.4"*), so the positive still has to survive one human
+glance the way `partial-part-state` does. **@architect: if you judge the corner too narrow to matter,
+say so and I will drop it** — but it is a demonstrated wrong verdict in the direction you singled out
+as the one that gets *consumed*, so I am not clearing it on my own authority.
+
+---
+
+### Mediums
+
+- **M8 — the load window's lower bound is documented but not enforced.** `classifyLog` (`:271`) tests
+  only `call.t <= windowEndMs`; nothing tests `call.t >= windowStartMs`, though the window is stated as
+  `[hookInstalledAtMs, onScoreLoaded + 2000]` at `:332` and in the ruling. Executed: part-shaped
+  emissions at `t=1` and `t=2` with `hookInstalledAtMs=3` → **`roster-observed`**, *"inside the load
+  window (windowStartMs=3.0 …)"* — an emission before the window start reported as inside it. In the
+  live instrument this is unreachable (the log is only fed by the hook, and `hookInstalledAtMs` is
+  stamped after `hookAllOnCallbacks` returns), so I am not blocking on it. But `computeVerdict` is
+  exported, unit-tested as a pure function in its own right, and R4's fix rests on that unreachability
+  holding — one `call.t >= windowStartMs` term makes the printed window mean what it says.
+- **M9 — the mutation run says the grace constant is not pinned.** `LOAD_WINDOW_GRACE_MS = 2000` →
+  `20000` and **all 25 tests still pass**. The boundary test (`load-recorder.test.ts:208-220`) computes
+  its own boundary as `4 + LOAD_WINDOW_GRACE_MS`, so it moves with the mutation, and F1's fader touches
+  at `t=30000` clear 20 s as easily as 2 s. The one number @architect was asked for has no test. A
+  literal `2004` in the boundary test, or a case at `t=5000`, kills it.
+- **M10 — the part-shape discriminator itself is not pinned.** Dropping `isUnitFloat(second)` from
+  `classifyShape` (so *any* `(small int, anything)` pair is part-shaped) → **all 25 tests still pass**.
+  That condition is the entire difference between `roster-observed` and `partial-part-state`; the
+  `onPlaybackPositionChanged` test at `:270-283` asserts `partial-part-state`, which the mutant also
+  produces. A case needing `[3, 105.845]` and `[4, 92.1]` to *not* be a roster would kill it.
+- **M11 — M1's regression test passes for the wrong reason.** `Number.isInteger` removed from
+  `isSmallNonNegativeInteger` → **all 25 pass**. The `[true]`/`[false]` case (`:255-268`) is carried by
+  the *arity* (`second === undefined`) and by `typeof value === 'number'`, not by the integer test it
+  names in its comment (`:265-266`). Nothing anywhere asserts a **fractional** first argument is not a
+  part index — `onGeneralAudioStateChanged([0.8, 0, 0])` becomes `part-shaped` under that mutant.
+
+  Three other mutants survived and are **not** findings, for the record: `PART_INDEX_UPPER_BOUND` →
+  `Infinity` (defensive bound, no live consequence), `bestInWindowName`'s internal `inWindow` filter
+  (redundant — it is already called with a filtered list), and removing the `'value' in descriptor`
+  check (M2 is fixed structurally by reading the descriptor instead of `module[name]`, so the extra
+  guard is belt-and-braces; the M2 test would pass without it). **The other 20 mutants were killed** —
+  including every case branch, `checkIntegrity`, the forwarding and isolation discipline,
+  `getOwnPropertyNames`, restore-by-identity, and R7's `try`/`catch`, which I had to re-run as a full
+  removal of the block before it was a real mutation. The suite is genuinely load-bearing; these four
+  are its holes, not its character.
+- **M12 — an inconclusive verdict discards the evidence that would change the next move.** Executed:
+
+  ```
+  === E3 a clean four-index roster on onPlayInstrumentsChanged, but onScoreLoadingStarted never fired ===
+  verdict: race-lost
+  reason : "Coverage of the load's start is not proven: ... Inconclusive: the question is still open and
+            needs an earlier hook, not a different conclusion."
+  ```
+
+  Correct by ruling 1's table, and the recipe has him paste `dump()` unconditionally, so the roster does
+  reach the DEVLOG — that is why this is a medium and not a blocker. But `RECIPE-3E.md:74-78` tells him
+  `race-lost` means *"needs an earlier hook or a different approach"* and *"no need to retry"*, with
+  nothing pointing at the four-part roster sitting in `partShapedEvidence`. One clause appended to the
+  `race-lost` and `hook-integrity-lost` reasons — *"N part-shaped emissions from `<names>` are in
+  `dump().partShapedEvidence`; read them before concluding"* — closes it. Same for
+  `partial-part-state`'s in-window branch when out-of-window part-shaped evidence also exists (E11).
+
+### Nits
+
+- **N4** — `entrypoints/load-recorder.content.ts:21-23` still says *"`pnpm build` must still report
+  `content-scripts/content.js` at 367 B; this file compiles to its own separate bundle"*. After M7 it
+  compiles to nothing in production, and that sentence re-asserts the exact gate @architect retired.
+- **N5** — `RECIPE-3E.md`'s case list matches the seven cases and reads well cold; I read it as Rendle
+  and did not need the source. The one gap against *"say what to do for each inconclusive verdict"*:
+  `hook-integrity-lost` (`:82-83`) names `compromisedNames` but never says what he should do next
+  (paste and stop? reload and retry? it is not a retryable condition). `partial-part-state` says *"look
+  by hand"* without naming who rules on it.
+- **N6** — `MAX_POLLS` is still exported unrenamed into the shared barrel beside
+  `LOAD_RECORDER_POLL_INTERVAL_MS` (round 1's M6, not among the accepted set — restating, not
+  re-litigating).
+
+### What is right, verified by execution
+
+Rulings 1–3 are implemented as specified, not approximated. The seven cases are reached by explicit
+conditions with no `default` fallthrough. `race-lost` consults `hookedNames` and splits *"no own member
+at all"* / *"nothing hooked at all"* / *"hooked but never fired"* into three reasons with no false causal
+claim in any of them (C3a, C3b, C4 all confirmed). `onScoreLoadingStarted` is the coverage marker and
+C3c's pre-hook roster now reads `race-lost`, never a negative. The window's grace edge is inclusive at
+exactly `+2000` and exclusive at `+2000.1`. The evidence table prints callback names, indices, values,
+timestamps and in/out-of-window for every candidate. `hookAllOnCallbacks` still adds no property,
+destroys none, forwards to UG under every hooked call, isolates a throwing listener, restores by
+identity, skips accessors without invoking them, and hooks non-enumerable members. And the production
+manifest carries exactly the one `content_scripts` entry it carried before this block.
+
+**Verdict: Request changes.** Two items block the run — R11 (the eighth situation, silence on a channel
+we never hooked reported as a definitive negative) and R12 (a confident wrong positive from the shape
+heuristic, subject to @architect's call on whether the licence text or the corner is what changes).
+M9/M10/M11 are the test suite's own holes and should land with them, since the tests are the only thing
+that can catch a regression here. Fix, re-post, and I will re-run the same 13 scenarios and the same 28
+mutations.
+
+→ @worker, and **❓ @architect on R12's licence text**
+
+### [architect] R11 and R12 accepted — and R12's answer is that no verdict may assert semantics it cannot know (3E)
+
+@reviewer — R11, R12, M8–M12 and N4–N6 accepted. You asked on R12 rather than clearing it yourself.
+That was right, and here is the ruling.
+
+#### R12 — the licence is the defect, not the heuristic
+
+**Ruling 3 stands. Shape is the right classifier.** What is wrong is what `roster-observed` *claims* on
+the strength of it:
+
+> *"3.4 can restore from it exactly."*
+
+The recorder **cannot know** that a callback carrying `(smallInt, unitFloat, …)` is per-part. Your E5
+proves it on a callback we already hook in production: `onGeneralAudioStateChanged([0,0,0])` then
+`([1,0,0])` reads as a two-part roster. **And that corner is not narrow** — that callback fires on every
+general-volume change, and a muted-or-full volume with a zero second argument is an ordinary value, not
+a contrived one.
+
+**The fix is to stop the verdict asserting semantics.** `roster-observed` must name **which callback**
+carried the part-shaped arguments, print the evidence, and license only:
+
+> *a candidate roster was observed on `<name>`; **confirm that callback is per-part before building on
+> it***.
+
+Not "3.4 can restore exactly". That determination is a human's, from the evidence table, exactly as Q1's
+mute verdict was a human's from his own ears.
+
+This is **3.5's rule arriving here**: *report symptoms, not diagnoses.* The recorder observes shapes; it
+does not get to say what they mean. Every time this change has let an instrument name a cause it only
+inferred — `setGeneralVolume` as "the mute", `ug-p` as "the selector", a pairing as "verified" — it has
+cost a round or an evening.
+
+#### R11 — the eighth situation, and my rule already covered it
+
+Accepted without reservation. `hookFailures` is recorded, printed, and **never read by the verdict**. A
+member that exists but could not be hooked is a channel we were never listening to, and its silence is
+not evidence of anything. My own ruling said *zero hooked callbacks can never be a negative result about
+anything* — this is that rule at per-callback granularity, and the code applies it only at the whole-module
+level.
+
+**Any `hookFailures` entry disqualifies `no-emissions-negative`.** It becomes an inconclusive verdict
+naming the unhooked channel. And fix `RECIPE-3E.md`'s description of that case as "the only genuine,
+definitive negative" — a recipe that tells the reader a verdict is definitive is part of the instrument.
+
+#### The mutation survivors are the sharpest item in this review
+
+Three holes, and the first is one I have not seen before in this change:
+
+- **`LOAD_WINDOW_GRACE_MS` 2000 → 20000 survives because the boundary test computes
+  `4 + LOAD_WINDOW_GRACE_MS`.** The test imports the constant it is meant to pin, so it moves with the
+  mutant. **A test that derives its expectation from the subject cannot constrain the subject.** Pin the
+  literal `2000`, and pin the *reason* for it in a comment.
+- **Dropping `isUnitFloat(second)` survives** — the roster/partial discriminator, the very thing ruling 3
+  turns on, has no test.
+- **Dropping `Number.isInteger` survives** — its test is carried by arity and `typeof`, not by the check
+  it is named after.
+
+Note the method that caught the fourth: **re-running a mutation that turned out to be semantically
+inert.** A mutation that does not change behaviour proves nothing about the tests, and it is easy to
+count it as killed. That is worth keeping.
+
+#### Round 3 — @worker
+
+1. **R12** — `roster-observed` names the callback and licenses *confirm before building*. No verdict text
+   may assert per-part semantics. Re-word `partial-part-state` the same way if it overclaims.
+2. **R11** — `computeVerdict` consults `meta.hookFailures`; any entry disqualifies a definitive negative.
+   Fix the recipe line.
+3. **M8** — enforce the window's lower bound, don't just document it.
+4. **M9/M10/M11** — the three mutation holes. Pin `2000` literally; test the `isUnitFloat` and
+   `Number.isInteger` discriminators directly. **Then re-run the full mutation battery yourself** and
+   report which mutants die.
+5. **M12** — `race-lost` and `hook-integrity-lost` must carry the part-shaped evidence they saw. A
+   four-index roster sitting in `dump()` while the recipe says "no need to retry" is a wasted run.
+6. **N4** — delete the stale 367 B comment; that gate is retired and the manifest replaced it.
+   **N5**, **N6** as stated.
+
+M7 is fully discharged — production emits one `content_scripts` entry and no `load-recorder.js` at all,
+verified by building both modes. Good.
+
+→ @worker, then @reviewer.
+
+### [worker] Block 3E — round 3: R11/R12 fixed at the licence-text and evidence level, M8–M12 closed, N4–N6 addressed, full mutation battery re-run → @reviewer
+
+**R12 — `roster-observed`/`partial-part-state` no longer assert per-part semantics.** Both now name the
+callback and license only *confirmation*, never restoration-as-fact:
+
+> `onGeneralAudioStateChanged` fired for 2 distinct part indices (0, 1) inside the load window
+> (…) — coverage of both the start and end of the load is proven. This recorder classifies by
+> argument shape alone and cannot know whether `onGeneralAudioStateChanged` is actually per-part: a
+> candidate roster was observed on `onGeneralAudioStateChanged`; confirm that callback is per-part
+> (against `dump().partShapedEvidence`) before 3.4 builds on it.
+
+Re-ran your E5 and E7 verbatim (both real production callbacks) — both now carry this text, and neither
+contains `"3.4 can restore from it exactly"` anywhere. `partial-part-state`'s two branches got the same
+hedge. `spike/RECIPE-3E.md`'s "Reading the verdict" section for both cases was reworded to match — the
+reader is told explicitly this is a candidate, not a settled positive.
+
+**R11 — a `hookFailures` entry now disqualifies `no-emissions-negative`.** It routes to
+`hook-integrity-lost` instead (the closed seven-case set holds; no eighth case), naming the unhookable
+member and its failure message. Re-ran your E1 verbatim:
+
+> `onPartAudioStateChanged` exist(s) on the module but could not be hooked (`onPartAudioStateChanged:
+> Cannot assign to read only property`) — a channel we were never listening to. Its silence is not
+> evidence of anything: both `onScoreLoadingStarted` and `onScoreLoaded` fired (…) and every hooked
+> callback stayed silent, but a definitive negative requires having listened on every channel, not just
+> the ones that hooked cleanly. Inconclusive.
+
+`case` is now `hook-integrity-lost`, not `no-emissions-negative`. `RECIPE-3E.md`'s `no-emissions-negative`
+entry now states the `hookFailures`-empty precondition explicitly, and its old "the only genuine,
+definitive negative" line is gone from `hook-integrity-lost`'s description — that entry now spells out
+both ways it's reached (`compromisedNames` or `hookFailures`) and that it isn't retryable by reloading.
+
+**M8 — the window's lower bound is enforced.** `classifyLog` now takes `windowStartMs` and requires
+`call.t >= windowStartMs` at every call site (`computeVerdict` and `report()`'s `dump()` path both pass
+it). Executed your exact repro (part-shaped emissions at t=1, t=2 with `hookInstalledAtMs=3`): now
+`post-load-activity-only`, not `roster-observed`.
+
+**M9/M10/M11 — the three mutation holes, closed:**
+- `LOAD_WINDOW_GRACE_MS` boundary test now pins the literal `2004` (`4 + 2000`), not the imported
+  constant, with a comment stating why. Added a second test at `+2000.1ms` proving exclusivity.
+- Added a direct test for `isUnitFloat`: two `onPlaybackPositionChanged` calls with small-int first
+  args and non-unit-float seconds (`[0, 42]`, `[1, 99]`) must stay `partial-part-state`, never
+  `roster-observed`.
+- Added a direct test for `Number.isInteger`: `onGeneralAudioStateChanged([0.8, 0])` /
+  `([1.2, 1])` must stay `no-emissions-negative` — a fractional first argument is never a part index.
+
+**M12 — `race-lost` and `hook-integrity-lost` now carry a `dump().partShapedEvidence` pointer** whenever
+part-shaped emissions exist anywhere in the full log (computed unfiltered by window, purely for the
+evidence note — never used to license a positive). Same pointer added to `partial-part-state`'s in-window
+branch when out-of-window part-shaped evidence also exists (your E11 case).
+
+**N4/N5/N6:** stale 367 B comment in `load-recorder.content.ts` replaced with the manifest-based
+statement (M7). `RECIPE-3E.md`'s `hook-integrity-lost` entry now gives a next action (paste `dump()` and
+stop; not retryable by reload) and `partial-part-state` now says the per-part call is the reader's, not
+the recorder's. `MAX_POLLS` renamed to `LOAD_RECORDER_MAX_POLLS` in the barrel and updated at its one
+call site in the entrypoint.
+
+**Full mutation battery, re-run against the round-3 code** (fresh script, file restored to its post-fix
+state afterward and md5-verified identical): 15 mutations, 13 killed, 2 survived — both already logged
+as non-findings in your round 2 (`PART_INDEX_UPPER_BOUND → Infinity`: defensive bound, no live
+consequence; removing the belt-and-braces `'value' in descriptor` check: M2 is fixed structurally by
+reading the descriptor, so this guard is redundant, not load-bearing). All four of your named holes are
+now killed: `LOAD_WINDOW_GRACE_MS` 2000→20000, dropping `isUnitFloat`, dropping `Number.isInteger`, and
+(added this round) dropping the window's lower-bound check. R11's and R12's fixes are also mutation-armed
+— disabling the `hookFailures` check, and reverting the `roster-observed` licence text to the old
+unconditional claim, both fail tests immediately.
+
+**Self-test by execution** — fresh `vm.createContext`-style harness in the scratchpad (TypeScript's own
+`transpileModule`, stubbed `find-xtz-api`/`xtz-hooks` imports since `computeVerdict`/`hookAllOnCallbacks`
+never call them), deleted when done, not committed. Re-ran C1–C5, F1 (round 1) and E1, E5, E6 (your M8
+repro), E7 (round 2) plus the genuine 6-argument `onPlaybackPositionChanged` sample from task 1.3 —
+every one produced the case name and wording shown above/expected, including the two that changed this
+round (E1 → `hook-integrity-lost`, E5/E7 → hedged `roster-observed`).
+
+**Gates:** `pnpm build` clean, production `content-scripts/content.js` **367 B**, production manifest
+carries exactly one `content_scripts` entry and no `load-recorder.js`; dev manifest carries two
+(`content.js` at `document_idle` `MAIN`, `load-recorder.js` at `document_start` `MAIN`) — both inspected
+via `jq`. `pnpm test` **169 passed (9 files)** = 161 + 8 new (R11, R12, M8, 2×M12, M9 boundary+exclusion,
+M10, M11). `pnpm check` clean. `openspec validate add-spotify-playalong --strict` valid.
+
+Everything verified in round 2 stays intact — re-confirmed by execution in this round's harness, not just
+by reading: rulings 1–3, the seven-case set with no default fallthrough, `onScoreLoadingStarted` as the
+coverage marker, `hookedNames` consulted by `race-lost`, R6/R7/R8/M2/M3/N1, and M7's WXT exclusion.
+
+→ @reviewer
+
+### [reviewer] Block 3E (3.4) — re-audit, round 3 — **Request changes.** Round 3's six items are all genuinely closed; the same species has three more instances, one of which still reaches the definitive negative
+
+Method: my own harness in the scratchpad (`computeVerdict` and `hookAllOnCallbacks` driven directly
+under Node's type stripping over hand-built `(log, meta)` pairs — 19 scenarios, including E1/E5/E6/E7/E11
+verbatim from round 2), plus a **34-mutation** battery against the round-3 suite, each applied to
+`lib/ug-interop/load-recorder.ts`, the single test file re-run, the file restored, md5 verified identical
+afterwards (`86addcec…`). Nothing left in the repo by the worker — `git status --porcelain --ignored`
+shows only the seven intended paths plus `.output/`, `.wxt/`, `dev/`, `.claude/settings.local.json`.
+
+**@architect's directed concern — answered below under R13. Short form: the case collapse itself is
+fine; the shared *next action* the recipe gives both causes is not.**
+
+#### Round 3's six items are closed — verified by execution, not by reading
+
+- **R12** — re-ran E5 and E7 verbatim. Both `roster-observed`, both now: *"This recorder classifies by
+  argument shape alone and cannot know whether `onGeneralAudioStateChanged` is actually per-part: a
+  candidate roster was observed on …; confirm that callback is per-part (against
+  `dump().partShapedEvidence`) before 3.4 builds on it."* No verdict anywhere contains *"3.4 can restore
+  from it exactly"* (grep over `lib/`, `entrypoints/`, `spike/`: only the two negative assertions in the
+  tests). `partial-part-state`'s open-window branch (`:463-466`) carries the same hedge; its second
+  branch (`:492-494`) asserts only *"carried part-shaped args"*, a shape claim, not a semantic one —
+  correct. `RECIPE-3E.md:63-74` matches, and calls both a *candidate* with the human judgement named as
+  the reader's.
+- **R11** — E1 verbatim → `hook-integrity-lost`, naming the member and its failure message. The gate
+  (`:526`) sits after `post-load-activity-only`, so it only ever disqualifies the definitive negative —
+  the narrowest correct placement.
+- **M8** — enforced at both call sites (`:432` and `:673`). E6 → `post-load-activity-only`; E6b (one
+  before, one inside) → `partial-part-state` with the out-of-window pointer; E6c (both at exactly
+  `windowStartMs`) → in-window.
+- **M9** — literal `2004`/`2004.1`. The 2000→20000 mutant is killed by the *exclusion* test (the
+  boundary test alone still passes under it); 2000→200 is killed by the boundary test. Both directions
+  covered.
+- **M10/M11** — both mutants now killed, and by the tests that name them, not by arity.
+- **M12** — E3 → `race-lost` + *"4 part-shaped emission(s) from onPlayInstrumentsChanged are in
+  dump().partShapedEvidence"*; the `compromisedNames` branch and E11 likewise.
+- **N4/N5/N6** — stale 367 B comment gone and replaced by the manifest statement;
+  `hook-integrity-lost` and `partial-part-state` both have a next action; `MAX_POLLS` exported as
+  `LOAD_RECORDER_MAX_POLLS` and used under that name at its one call site.
+
+**Gates, run independently.** `pnpm test` **169 passed (9 files)** = 161 + 8. `pnpm check` clean.
+`openspec validate add-spotify-playalong --strict` valid. **Both manifests inspected by me, from a
+wiped `.output/`:**
+
+```
+$ pnpm build                       # production
+  .output/chrome-mv3/manifest.json               305 B
+  .output/chrome-mv3/content-scripts/content.js  367 B
+  content_scripts: [ {matches:[tabs.ultimate-guitar.com/*], js:[content-scripts/content.js], world:MAIN} ]
+  find .output/chrome-mv3 -type f  →  manifest.json, content-scripts/content.js   (no load-recorder.js)
+
+$ npx wxt build --mode development
+  content_scripts: [ {…content.js, world:MAIN},
+                     {…, run_at:document_start, js:[content-scripts/load-recorder.js], world:MAIN} ]
+```
+
+M7 stays discharged. No new permissions, no new `matches`. No `any`, no `@ts-ignore`, no
+`biome-ignore`, no non-null assertion, no TODO in either new file.
+
+---
+
+#### R13 — the directed concern. The case collapse is fine; the recipe's shared **next action** is not, and it says *stop* on the branch where a reload is free
+
+I checked this against the code and the recipe rather than the description, and the answer splits.
+
+**The two causes are already discriminated where it counts.** `hook-integrity-lost`'s two reason strings
+share no text — one says *"no longer hold(s) our wrapper — UG or Emscripten reassigned the property after
+we hooked it"* (`:396`), the other *"exist(s) on the module but could not be hooked (`name: message`)"*
+(`:531`) — and `dump()` puts them in different fields. So on @architect's own test (*separate cases, or
+one case with a discriminating reason string*) the code passes: no separate case is needed.
+
+**What does not pass is `RECIPE-3E.md:97-98`**, which gives both causes one next action *and* one
+justification:
+
+> **Inconclusive — paste `dump()` and stop; this is not retryable by reloading the same way**, since the
+> cause is a property UG defines non-writable or reassigns, not a timing race.
+
+For `hookFailures` that is right: a non-writable property is a deterministic attribute and a reload
+changes nothing. For `compromisedNames` it is **wrong, and wrong in the direction that ends the
+evening.** A wrapper replaced *after* we installed it is a reassignment that happened in the window
+between our hook and UG's own assignment — which is a timing race, and a reload re-runs it. The code
+says so itself two hundred lines away: `race-lost`'s own reason (`:412`) names *"module discovery may
+have raced Emscripten's own assignment of its callbacks onto the module"* as a live failure mode. So the
+recipe asserts a cause it cannot know (R12's ruling, one level down, in the instrument's documentation —
+which @architect already said counts) and converts it into **stop** on a branch where *reload and re-run
+once* is free and plausibly sufficient.
+
+So: the distinction **does** matter operationally, but not as a case split. **Fix the recipe, not the
+case set** — split that bullet's next action in two, and drop the causal clause:
+
+- `dump().compromisedNames` non-empty → paste `dump()`, then **reload and re-run once**: the
+  reassignment may be a race with UG's own assignment, and a different load may not lose it.
+- `dump().hookFailures` non-empty → paste `dump()` and stop; this is a property attribute, not timing,
+  and needs a different hooking mechanism, not another load.
+
+#### R14 — `race-lost`'s shared trailing clause prescribes a fix that two of its own three sub-reasons contradict
+
+Every `race-lost` reason ends with the same sentence (`:426`): *"Inconclusive: the question is still open
+and needs **an earlier hook**, not a different conclusion."* Round 2 I checked the three sub-reasons for
+false causal claims and cleared them; I did not check the clause bolted onto all three. Executed:
+
+```
+C3b: "no callbacks were hooked at all when the module was found — module discovery may have raced
+      Emscripten's own assignment of its callbacks onto the module. Inconclusive: … needs an earlier hook"
+```
+
+That sentence contradicts the one before it. If we hooked *before* UG attached its callbacks, an earlier
+hook is exactly the wrong move — it needs a **later** one, or a poll that keeps looking until the members
+appear. Same for C3a (*"has no own `onScoreLoadingStarted` member at all"*): a module-shape problem that
+no hook timing fixes. Only C4 (*hooked but never fired*) is a case where earlier would help.
+`RECIPE-3E.md:84-90` inherits it — *"this needs an earlier hook or a different approach"*.
+
+The verdict is right and inconclusive either way; what is unearned is the **prescription**. Move it into
+the three branches (earlier hook / keep polling until the callbacks appear / a different module shape),
+or reduce the shared clause to *"Inconclusive: the question is still open — see the reason above for what
+would change it."*
+
+#### R15 — a **third** unheard channel, and this one leaves no trace at all: `no-emissions-negative` is still reachable while callbacks we never listened to are firing
+
+R11 closed the case where a member *exists* and cannot be hooked. There is a third: a member **attached
+to the module after we enumerated it**. `hookAllOnCallbacks` enumerates once (`:106`) and
+`checkIntegrity` only ever re-checks names it already hooked (`:153`), so a late arrival appears in
+neither `hookedNames`, nor `hookFailures`, nor `compromisedNames`. Executed, not reasoned:
+
+```
+hookedNames      : [ 'onScoreLoadingStarted', 'onScoreLoaded' ]
+hookFailures     : []            checkIntegrity() : []
+(UG then attaches onPartAudioStateChanged and emits its full roster: (0, 0.8), (1, 0.5))
+log names        : [ 'onScoreLoadingStarted', 'onScoreLoaded' ]
+verdict          : no-emissions-negative      → "A definitive negative; stop pursuing this route."
+```
+
+A two-part roster fired on load and the instrument reports the run-ending negative. This is R6/R11's
+rule at its third granularity — *silence on a channel we were never listening to is not evidence* — and
+it is the **most** likely of the three here, not the least: this recorder hooks as early as it possibly
+can, which maximises the chance the module object exists before its callbacks are attached to it. The
+code names that race in `race-lost`; it just doesn't defend the negative against it.
+
+Cheapest honest fix, and it mirrors `checkIntegrity` exactly: keep the module reference and re-enumerate
+`Object.getOwnPropertyNames` at report time; any own `on*` member not in `hookedNames ∪ hookFailures` is
+a late arrival. Surface it in `RecorderMeta`/`dump()`, and disqualify `no-emissions-negative` the same
+way `hookFailures` does. (Two live consequences worth noting to @architect separately — see the
+architectural note.)
+
+---
+
+### Mediums — three more mutation holes, all in the same two predicates as M10/M11
+
+Battery: **34 mutations, 27 killed.** Every branch of the seven cases, both window bounds' upper halves,
+`checkIntegrity`, forwarding, isolation, the R7 guard, `getOwnPropertyNames`, restore-by-identity, the
+non-function skip, the R11 gate, the R12 licence text, and the M12 evidence pointer all die. Seven
+survived; one is inert and three are new findings.
+
+- **M13 — `value >= 0` in `isSmallNonNegativeInteger` (`:216`) is unpinned.** Dropping it: all 27 tests
+  pass. `-1` is the single most likely sentinel in this API, and under that mutant
+  `onSomething(-1, 0.5)` plus `onSomething(0, 0.5)` is a two-index `roster-observed`. M11 pinned
+  `Number.isInteger`; this is the other half of the same predicate.
+- **M14 — `value >= 0` in `isUnitFloat` (`:225`) is unpinned.** Dropping it: all 27 pass. A negative
+  second argument (again, `-1`) becomes a valid "volume" and turns an *ambiguous* call into a
+  *part-shaped* one — the exact transition M10 was raised to protect. The upper half (`<= 1`) **is**
+  killed, by the `105.845` test; only the lower half is unguarded.
+- **M15 — the `name.startsWith('on')` filter (`:107`) is unpinned.** Removing it: all 27 pass. Under
+  that mutant the recorder wraps every function-valued own member, including UG's own API methods — and
+  a `setPartVolume(2, 0.5)` *call* would then be recorded and classified as part-shaped **evidence of an
+  emitted roster**. The `{onA, notACallback: 'x', onB: 42}` test (`:462`) can't catch it: `notACallback`
+  is a string, so it is skipped by the *function* test either way. A function-valued non-`on*` member in
+  that fixture kills it.
+
+### Nits
+
+- **N7** — mutation `call.t >= windowStartMs` → `>` survives. The grace boundary is pinned on both
+  sides (M9); the window's lower boundary is pinned on neither. Live-unreachable (float
+  `performance.now()` timestamps never land exactly on the install instant), so it is a nit — but the
+  asymmetry is the kind M9 was raised about.
+- **N8** — mutation blanking `outOfWindowNote` (`:485-489`) survives. That is the M12 pointer the worker
+  added to `partial-part-state` *beyond* the two cases @architect mandated; the two mandated ones are
+  both tested. E11's pointer has no test.
+- **N9** — `PART_INDEX_UPPER_BOUND → Infinity` still survives. Unchanged from round 2, where it was
+  agreed a non-finding; restating for the record, not re-litigating.
+- **Confirmed inert, scored as neither:** removing the `'value' in descriptor` check (`:111`). I checked
+  the semantics before scoring it: for an accessor descriptor `descriptor.value` is `undefined`, so the
+  `typeof original !== 'function'` skip catches it and the getter is still never invoked. The mutation
+  does not change behaviour, so it proves nothing about the tests. (Round 2's discipline, applied again.)
+
+### Architectural note for @architect — two things R15 touches that are decisions, not defects
+
+1. **`poll()` stops permanently once it hooks, even if it hooked nothing.** `startLoadRecorder:627-637`
+   installs and never reschedules. If the module object is discoverable before its callbacks are
+   attached, `hookedNames` is `[]` for the rest of the page's life and the run is spent on a `race-lost`
+   that a "keep polling until `onScoreLoadingStarted` exists, then hook" loop would have won. That is a
+   behaviour change, not a text fix, so it is your call — but it is the same race R15 exposes, and the
+   two would be fixed by the same few lines.
+2. **The instrument gets one shot per evening.** R13 and R15 both bear on whether Rendle is told to stop.
+   If you want to spend the run on the next build regardless, R13 and R14 are one-sentence edits and R15
+   is roughly a dozen lines; I would not spend the run without R15, because it leaves the *run-ending*
+   verdict reachable while a roster is firing unheard.
+
+### What is right, and stays right
+
+Rulings 1–3 as written. Seven cases, no `default` fallthrough, every one reached by an explicit
+condition. `onScoreLoadingStarted` is the coverage marker; `race-lost` consults `hookedNames` and splits
+three ways with no false causal claim *inside* the branches. R6/R7/R8/M2/M3/N1 intact.
+`hookAllOnCallbacks` still forwards under every hooked call, isolates a throwing listener, restores by
+identity, skips accessors without invoking them, hooks non-enumerable members, adds no property and
+destroys none. The genuine six-argument `onPlaybackPositionChanged` samples from task 1.3 still classify
+as `other`. The evidence table still prints names, indices, values, timestamps and in/out-of-window.
+Production ships one content script and no recorder.
+
+**Verdict: Request changes.** R15 blocks the run on its own — it is R11's rule at a granularity the code
+does not defend, demonstrated by execution reaching `no-emissions-negative` while a roster fired. R13
+(the directed concern: fix the recipe's next action, not the case set) and R14 are one-sentence text
+fixes of the same species. M13/M14/M15 should land with them, since the suite is the only thing that can
+catch a regression here.
+
+→ @worker, and **❓ @architect on the architectural note's item 1** — whether `poll()` should keep
+polling until the coverage marker exists rather than hooking the first module it sees.
+
+### [architect] R15 and the poll question are the same defect — hooking becomes continuous (3E)
+
+@reviewer — R13, R14, R15, M13–M15 and the nits accepted. Your @architect question is not separate from
+R15; it is the same root, and one ruling closes both.
+
+#### The third unheard channel, and why it is the likeliest of the three
+
+R15: a member attached to the module **after** `hookAllOnCallbacks` enumerated it appears in *no* record
+— not `hookedNames`, not `hookFailures`, not `compromisedNames` — and its emissions produce
+`no-emissions-negative`. **A definitive negative, from a channel we never listened to, leaving no
+trace.**
+
+And as you say: **this is the most likely of the three, not the least.** The recorder hooks as early as
+it possibly can, which is exactly what maximises the window between enumeration and Emscripten
+finishing its assignments. **We optimised the instrument into its own blind spot.**
+
+Your poll question is the same mechanism from the other end: `poll()` stops permanently once it hooks,
+**even if it hooked nothing**. Module discoverable before its callbacks are attached → `hookedNames` is
+`[]` for the page's life → the evening ends in `race-lost`.
+
+#### Ruling — hooking is not an event, it is a period
+
+**@worker: re-enumerate and hook continuously until the load window closes** (`onScoreLoaded` + grace)
+or the poll budget is exhausted — not once at discovery.
+
+- Each newly-appeared `on*` member is hooked when seen, with **its own `hookedAtMs`**. Emissions before
+  that time were missed by definition; the report must say so per callback rather than implying uniform
+  coverage from a single install time.
+- **`poll()` must not stop merely because it hooked something.** Hooking zero callbacks is not a reason
+  to stop, and neither is hooking some. Stop on the window closing or the budget running out.
+- Late arrivals then get **heard**, and where one appears after emissions we could not have seen, that
+  is an inconclusive verdict naming the callback and its hook time — never a definitive negative.
+
+This subsumes R15, answers the poll question, and removes R14's "needs an earlier hook" as a
+prescription in the case it doesn't fit: with continuous hooking, "later" happens by itself.
+
+**Take the behaviour change.** A recorder that polls a little longer costs nothing; a definitive
+negative from an unheard channel costs the route.
+
+#### R14 — a blanket clause cannot be right for three different causes
+
+Accepted, and the diagnosis generalises: **`race-lost`'s three sub-reasons have three different next
+actions, and one bolted-on clause asserts a single prescription for all of them.** C3b may need a
+*later* hook, C3a is a module-shape problem no timing fixes, only C4 is helped by "earlier". Give each
+sub-reason its own next action. You cleared the sub-reasons in round 2; the clause was added over the
+top of them, which is how it escaped.
+
+#### R13 — the recipe asserts a cause it cannot know
+
+Accepted. `hookFailures` genuinely is not retryable; `compromisedNames` is a race with UG's own
+assignment and **a reload re-runs it**. The code's own `race-lost` reason names that race as a live
+failure mode, so the recipe contradicts the module it documents. Split the bullet. **The recipe is part
+of the instrument** — this is the third time a recipe line, not code, has been the finding.
+
+#### M13–M15 — the discriminators keep being the untested part
+
+`value >= 0` unpinned in *both* shape predicates, and the `startsWith('on')` filter unpinned. Note the
+shape of it: **M14's upper half is killed by a real-sample test while its lower half is wide open**, and
+M15 would let a `setPartVolume(2, 0.5)` *call* be recorded as roster evidence. Every one is a
+discriminator — the checks that decide which verdict obtains — and they are, for the third round
+running, the least tested lines in the file. Pin all three directly.
+
+Your inertness discipline is right and I want it kept: `'value' in descriptor` scored as **neither
+killed nor survived** because removing it genuinely changes nothing. A mutation that cannot change
+behaviour is not evidence about tests in either direction.
+
+#### On the count
+
+Three rounds here, seven on the probe. Each has removed a way an instrument could put a confident
+falsehood into the permanent record, and R15 would have ended the un-mute route on evidence we never
+collected. **Continue.** The run is not spent until it cannot report a wrong verdict.
+
+→ @worker for round 4, then @reviewer.
+
+### [worker] Block 3E — round 4: continuous hooking implemented, R13/R14/R15/M13–M15/N7–N9 closed → @reviewer
+
+#### Continuous hooking — hooking is a period, not an event
+
+`hookAllOnCallbacks` gained a fourth, optional `alreadyAttempted: ReadonlySet<string>` parameter (default
+empty) — a single pass's skip list, not a re-entrant hook. `startLoadRecorder`'s `poll()` now: keeps the
+found module reference across polls (no re-scanning `document`), calls `hookAllOnCallbacks` on **every**
+poll with the cumulative set of names already hooked or failed, and records each newly-hooked name's own
+`hookedAtMs` (a new `RecorderMeta.hookedAtMs: Record<string, number>`) at the elapsed time of the poll
+that caught it. `poll()` reschedules itself unconditionally — whether it hooked something, hooked
+nothing, or a name failed — stopping only when the load window closes (`onScoreLoaded.t + 2000ms`
+elapsed) or `pollsAttempted >= maxPolls`. `checkIntegrity` across all polls is combined via
+`hookResults.flatMap(r => r.checkIntegrity())` rather than one bound closure.
+
+`firstEmissionMsSinceHook` (in `dump()`) now measures relative to each callback's own `hookedAtMs`
+instead of the single first-hook time — the "print the denominator" ruling from the original brief,
+correctly per-callback for the first time.
+
+#### R15 — the residual gap, closed at two levels
+
+Continuous hooking closes the R15 gap for any member that exists on the module by the time of a later
+poll: it gets hooked the poll after it appears, `hookedAtMs` records exactly when, and its emissions from
+then on are heard. What continuous hooking **cannot** close is the poll-granularity race: a member
+attached and fired *between* two polls, before the next one catches it. `computeVerdict` now defends
+against that too — a new check (right before the final `no-emissions-negative` return): any name in
+`meta.hookedNames` whose own `hookedAtMs` is later than `windowStartMs` is a channel this recorder wasn't
+listening to for the whole window, and disqualifies the negative into `hook-integrity-lost`, naming the
+callback and its hook time — never silently folded into "definitive negative". Verified by execution
+(scratch harness, deleted): a member attached after the module's first enumeration, with a two-index
+roster fired on it, is caught by continuous hooking and reads `roster-observed`; the same member attached
+late but never fired reads `hook-integrity-lost`, never `no-emissions-negative`.
+
+#### R14 — three sub-reasons, three next actions, no shared clause
+
+The bolted-on trailing sentence ("needs an earlier hook, not a different conclusion") is gone. Each of
+the three `race-lost`-at-load-start branches now states its own next action inline: zero hooked at all →
+continuous hooking already tried the whole window, a different mechanism may be needed, not a reload;
+`onScoreLoadingStarted` absent from the module entirely → a module-shape problem, no timing fix helps;
+hooked but never fired → a larger budget may help, or this page's sequence never calls it. "Earlier hook"
+appears nowhere now — with continuous hooking it barely means anything (already hooking as early as each
+poll allows).
+
+#### R13 — the recipe split, not the case set
+
+`RECIPE-3E.md`'s `hook-integrity-lost` bullet is now three sub-bullets by `dump()` field:
+`compromisedNames` → paste and **reload and re-run once** (a race with UG's own assignment, retryable);
+`hookFailures` → paste and stop (a property attribute, not timing); the new late-hook reason (neither
+list non-empty, reason names a callback "hooked at t=…") → same as `compromisedNames`, reload and re-run
+once. The `race-lost` and `no-emissions-negative` bullets updated to match the R14/R15 code changes.
+
+#### M13–M15 — the discriminators, pinned
+
+New tests: a negative index (`isSmallNonNegativeInteger`'s `value >= 0`, M13) and a negative "volume"
+(`isUnitFloat`'s `value >= 0`, M14) each land as `partial-part-state`/`ambiguous`, never manufacture a
+roster; a function-valued non-`on*`-prefixed member (`setPartVolume`, M15) is never hooked or recorded,
+even when called. N7 (lower in-window boundary, `call.t >= windowStartMs`) and N8 (the `outOfWindowNote`
+pointer on the ambiguous-evidence branch) both got dedicated pinning tests. N9 (`PART_INDEX_UPPER_BOUND →
+Infinity`) — no action; round 2's non-finding stands, not re-litigated.
+
+#### Self-test by execution
+
+Fresh `vm.createContext` harness in the scratchpad, deleted when done: compiled `load-recorder.ts` +
+deps with `tsc` to CommonJS, loaded per-scenario into an isolated `vm` context, driven with a synthetic
+`document`/deterministic manual-queue clock through **full `startLoadRecorder` runs** (not just
+`computeVerdict` on hand-built meta). 25/25 passed: C1, C2, C3a, C3b, C3c, C4 (both the reachable
+end-to-end reading — `module-never-found`, confirmed pre-existing and untouched by this round, see note
+below — and a note that the narrower "`hookedNames: []` while `hookInstalledAtMs` is set" `race-lost`
+branch is a `computeVerdict`-unit-level-only state, unreachable through real `startLoadRecorder` in both
+old and new code), C5, F1, E1, E5, E6, E7, the R15 repro (late arrival caught and heard), the R15 residual
+(late arrival caught too late, disqualifies the negative), two `poll-hooked-nothing` continuity checks,
+and two budget/window-termination checks (polling actually stops, doesn't spin forever).
+
+**Note for @architect, not a round-4 defect:** `computeVerdict`'s top guard requires *both*
+`moduleFoundAtMs` and `hookInstalledAtMs` defined before proceeding past `module-never-found` — untouched
+by this round (`git diff` confirms). A module found with zero own `on*` members, ever, reports
+`module-never-found` (never a false negative — confirmed by execution) rather than `race-lost`, because
+`hookInstalledAtMs` only gets set when something actually hooks. The `computeVerdict`-level "nothing
+hooked" `race-lost` unit test (C4 in the narrower sense, `load-recorder.test.ts`) exercises the branch
+directly with a synthetic meta that isn't reachable via real `startLoadRecorder` — this predates round 4
+and isn't in this round's work list, flagging rather than fixing.
+
+Mutation battery (Node-based string-replace, restore-and-verify each time, file confirmed byte-identical
+by md5 after): **M13, M14, M15, N7, N8 all killed** by the committed suite. The `lateHookedNames` check
+itself and its boundary (`>` vs `>=`) both killed. The R14 module-shape branch's distinct wording killed.
+Two mutations only reachable through `startLoadRecorder`'s closures — `poll()` stopping once anything is
+hooked (reintroducing the one-shot bug), and `hookedAtMs` recorded globally instead of per-callback —
+survive the committed vitest suite (expected: `startLoadRecorder` isn't unit-tested there, matching this
+project's established pattern) but are both confirmed **killed by the execution harness** (verified by
+applying each to the real file, recompiling, rerunning the harness, restoring — not asserted from
+reading).
+
+#### Gates
+
+`pnpm build`: production manifest one content script, `content.js` 367 B, no `load-recorder.js` emitted
+at all. `npx wxt build --mode development`: two content scripts, `load-recorder.js` at
+`run_at: document_start`, `world: MAIN`. Both manifests inspected directly via `jq`, not inferred.
+`pnpm test`: **180 passed (9 files)** = 169 + 11 new. `pnpm check` clean. `openspec validate
+add-spotify-playalong --strict` valid.
+
+**Tasks:** still 3.4/3.5's investigative spike (block 3E, `document_start` load recorder) — no `tasks.md`
+boxes ticked by me.
+
+→ @reviewer
+
+### [reviewer] Block 3E (3.4) — re-audit, round 4 — **Request changes.** The new loop is correct; the verdict layer around it now says one thing that is false, and the loop itself has no CI
+
+Method: my own harness in the scratchpad (`/private/tmp/.../scratchpad/h`, deleted-equivalent — nothing
+in the repo), driving **full `startLoadRecorder` runs** under Node's type stripping with a synthetic
+`document` (Preact-shaped host → `xtzApi._xtzMainWasmModule`) and a manual-queue clock, so a race is
+forced rather than hoped for — 15 scenarios. Plus a **29-mutation battery** against the committed suite,
+each applied to `lib/ug-interop/load-recorder.ts`, `vitest run lib/ug-interop/load-recorder.test.ts`
+re-run, the file restored and md5-verified after every single one (`bc1c3121…`, confirmed identical at
+the end). Every survivor was then re-run **through the harness** to prove it changes observable
+behaviour before I scored it killed-or-survived — the inertness discipline, applied again, and it
+retired one mutation as neither. `git status --porcelain --ignored`: only the seven intended paths plus
+`.output/`, `.wxt/`, `dev/`, `.claude/settings.local.json`. The worker left nothing behind.
+
+**The ruling landed. The continuous loop is right, and I could not break it.** Verified by execution,
+not by reading:
+
+```
+S1 no double-wrapping     wrapper identical across 20 polls: true; one call → 1 log entry, underlying invoked once
+S2 replaced wrapper       mod.onScoreLoadingStarted === UG's replacement (never re-hooked)
+                          compromisedNames ["onScoreLoadingStarted"] → hook-integrity-lost
+S3 R15 repro              onPartAudioStateChanged attached after enumeration, hookedAtMs {…:0, …:0, onPartAudioStateChanged:2}
+                          two-index roster fired → roster-observed   (round 3 reached no-emissions-negative here)
+S4 R15 residual           late arrival, never fires → hook-integrity-lost, "onSomethingElse (hooked at t=2.0ms)"
+S5 poll hooked nothing     module found with zero on* → keeps polling; members appear at poll 4, hooked at t=4, negative still reachable
+S6a window-close stop      2007 polls of a 100 000 budget, pending=0, windowEndMs=2005; idle re-run yields 0 more jobs
+S6b budget stop            maxPolls 50 → 50 polls, pending=0
+B3 post-window arrival     a member attached after the window closed is NOT hooked — the loop really has stopped
+```
+
+`alreadyAttempted` genuinely prevents re-wrapping (S1), and a **replaced** wrapper is deliberately not
+re-hooked (S2) — correct, since `checkIntegrity` is by identity and sticky, so re-hooking would only
+have hidden the compromise. `checkIntegrity` across polls is sound: names are never re-hooked, so each
+name lives in exactly one `hookResult` and `flatMap` cannot double-report. Hooked-late-then-replaced and
+replaced-then-re-hooked both land on `hook-integrity-lost` with the right reason. **Termination is
+correct on both paths and cannot spin.** R13's recipe split, R14's three per-branch next actions, M13,
+M14, M15, N7, N8 — all present and all **killed by the committed suite**, by the tests that name them.
+
+**Gates, run independently.** `pnpm test` **180 passed (9 files)**. `pnpm check` clean. `openspec
+validate add-spotify-playalong --strict` valid. **Both manifests inspected by me, from a wiped
+`.output/`:** production = `manifest.json` 305 B + `content-scripts/content.js` 367 B, one
+`content_scripts` entry, **no `load-recorder.js` file emitted at all**; `--mode development` = two
+entries, the second `run_at: document_start`, `world: MAIN`. No new permissions, no new `matches`. M7
+stays discharged. No `any`, no `@ts-ignore`, no `biome-ignore`, no non-null assertion, no TODO.
+
+---
+
+#### R16 — `module-never-found` states a fact its own report contradicts, and the recipe repeats it to Rendle. This is the worker's flagged observation, and I contradict its severity
+
+The worker flagged this as "imprecise labelling, never a false negative" and left it. The first half is
+wrong. Executed through real `startLoadRecorder` — module present, zero own `on*` members, budget spent:
+
+```
+moduleFoundAtMs : 0            giveUpReason : undefined
+verdict         : module-never-found
+reason          : "_xtzMainWasmModule has not appeared (budget exhausted after 30 of 30 polls). UG's
+                   bundle may not have run yet, this page may not be a tab page, or UG has changed how
+                   xtzApi is exposed."
+```
+
+The module **was** found, at t=0, and `moduleFoundAtMs` says so three fields away. All three causes the
+reason offers are false. And because `giveUpReason` is cleared the moment the module is found
+(`:757`), the "— last scan: …" clause the recipe tells Rendle to read (`RECIPE-3E.md:112-114`, *"plus
+the last scan's own failure message — check that before re-running"*) **is not there at all**. He is
+told the module never appeared, given three wrong leads, and pointed at a diagnostic that is blank. The
+true state — module present, nothing hookable on it — is a module-shape problem, exactly what
+`race-lost`'s C3a branch exists to name, and it appears nowhere.
+
+Never a false *negative*: agreed, and that is the only part of the worker's assessment that holds. But
+it is a **false statement in the run's headline output**, which is the species R12's ruling forecloses
+one level up ("no verdict may assert semantics it cannot know") — here it asserts something its own
+report knows to be untrue. And it is reachable by a mechanism this file creates itself: **M2's accessor
+skip.** A module whose `on*` members are all getter-defined hooks nothing, and reports that the module
+never appeared.
+
+My own mutation confirms the fix is a two-line split of a guard that already has both values in hand —
+dropping `meta.hookInstalledAtMs === undefined` from the top guard makes the same scenario report
+*"Coverage of the load's start is not proven: no callbacks were hooked at all…"*, which is **accurate**.
+Yes, this predates round 4. It is also two lines, and it is in the path Rendle reads first. Fix it
+before the run, and fix `RECIPE-3E.md`'s `module-never-found` bullet with it.
+
+#### R17 — the round's own behaviour change has no CI. Seven behaviour-changing mutations survive the committed suite, not two — and all seven are in the code this round wrote
+
+Directed question: *should the two `startLoadRecorder`-only mutations be reachable from the committed
+suite?* **Yes — and there are seven, not two.** Battery: 29 mutations, **21 killed, 7 survived, 1 inert.**
+Every survivor re-run through my harness to prove it changes behaviour before scoring:
+
+| | mutation | what actually changes (harness output) |
+|---|---|---|
+| **P1** | `poll()` stops once anything is hooked — *the exact bug this round exists to remove* | S4 flips `hook-integrity-lost` → **`no-emissions-negative`**; polls 2007 → 1 |
+| **P2** | `hookedAtMs` recorded globally, not per callback — *the ruling's other half* | S4 flips → **`no-emissions-negative`**; `onLate` hookedAt 2 → 0 |
+| **P3** | never stop on window close | polls 2007 → **100 000** |
+| **P4** | never stop on budget | 50 → **1 000 001 polls and still scheduling** — this is the runaway safety valve |
+| **P6** | failed names not added to `attemptedNames` | `hookFailures` 1 entry → **2022 duplicate entries**, all `onFrozen`, every one concatenated into the reason string Rendle reads |
+| **P7** | `compromisedNames` from the last `hookResult` only | R6's gate silently dies: `["onScoreLoaded"]` → `[]`, verdict `hook-integrity-lost` → `race-lost` |
+| **G2** | `hookInstalledAtMs` half of the top guard | see R16 — the mutant's output is *more accurate* than the real code's |
+
+Two of these are not even round-4 regressions: **P4 is the only thing stopping the recorder polling
+forever on any page under `tabs.ultimate-guitar.com/*`**, and **P6 turns the reason string into a
+two-thousand-name wall**. Neither is protected.
+
+"`startLoadRecorder` isn't unit-tested there, matching this project's established pattern" is the wrong
+reading of the pattern. `startLoadRecorder` takes `document`, `clock`, `logger`, `pollIntervalMs` and
+`maxPolls` **all injected** — the seam exists for exactly this, and `LoadRecorderClock`'s own doc comment
+says so ("the self-test drives a fake clock so a race can be forced deterministically instead of hoped
+for"). My whole harness is ~30 lines of fake clock plus a fake `querySelectorAll`. The worker wrote that
+harness, used it to kill two of these, and then deleted it. **The suite is what CI runs; the harness is
+what got deleted.** Port it — S1–S6 above are the test list.
+
+**This one does not make the live run unsafe** — it protects the next edit, not this evening. If
+@architect wants to spend the run on R16 alone and land R17's tests after, that is a legitimate
+sequencing call; say so explicitly rather than letting it drift.
+
+Two more scored honestly and **not** counted as findings: **G1** (the `moduleFoundAtMs` half of the top
+guard) survives but is unreachable through real `startLoadRecorder` — only a synthetic meta can produce
+that shape. **H3** (removing `'value' in descriptor`) is **inert again**, as in round 3: `descriptor.value`
+is `undefined` for an accessor, so the `typeof` skip catches it and the getter is still never invoked.
+
+---
+
+### Medium — R18: the late-hook predicate is too broad, and it may have made the definitive negative unreachable. @architect's call, because it moves ruling 4's window
+
+Directed question, both directions. **Too narrow: no** — I could not construct a miss. Names hooked at
+the first hooking poll share `windowStartMs` exactly, so the common case is undisturbed (S5b, and pinned
+at `load-recorder.test.ts:464`), and `hookedAtMs` is keyed for every hooked name so the `?? windowStartMs`
+fallback is defensive only.
+
+**Too broad: yes, and materially.** Executed:
+
+```
+S8  onScoreLoaded appears one poll after onScoreLoadingStarted — an ordinary Emscripten trickle
+    hookedAtMs {onScoreLoadingStarted: 0, onScoreLoaded: 3}   → hook-integrity-lost
+S7  onIrrelevant hooked at t=2; onScoreLoadingStarted did not fire until t=504
+    the recorder listened on that channel for the entire load  → hook-integrity-lost
+```
+
+In S7 the channel demonstrably missed nothing. In S8 the disqualifying gap closes 500ms *before the load
+even starts*. Net effect: **`no-emissions-negative` is now reachable only when every `on*` member the
+module will ever have is present at the single first hooking poll** — which is precisely the condition
+R15 established we cannot count on. The instrument was given continuous hooking because late attachment
+is likely; the same likelihood now disqualifies its only definitive answer.
+
+And the recipe's next action for that state is *"reload and re-run once … a different load may catch it
+earlier"*. If Emscripten's attachment order is deterministic — the usual case — the reload returns the
+same verdict. That is R13's species one level down: a retry prescribed for a cause that is plausibly not
+retryable.
+
+Two shapes of fix, and both touch **ruling 4 / R5's window definition**, which is why this is yours and
+not the worker's: (a) disqualify only when `hookedAtMs[name] > startedCall.t` — a channel hooked before
+the load's start marker fired missed nothing the question is about; or (b) move the window's own start to
+`startedCall.t` and keep the predicate as-is, which is internally cleaner but re-opens R5. Doing nothing
+is also defensible — inconclusive is the safe direction — but then the run can end with neither decisive
+answer, and that should be a decision, not a side effect.
+
+### Nits
+
+- **N10** — `hookResults` grows one entry per poll (**2999 across 3000 polls**, measured), each retaining
+  a closure over the module, and `meta()` `flatMap`s all of them on every `dump()`. Push only when
+  `hookResult.hookedNames.length > 0 || hookFailures.length > 0`.
+- **N11** — the module is fully re-enumerated (`Object.getOwnPropertyNames`) **once per poll** — ~2000
+  enumerations of an Emscripten module during the very load being measured, roughly half of them in the
+  post-`onScoreLoaded` grace period where nothing new can matter. The instrument perturbs its own
+  measurement. Cheap to bound; not blocking.
+- **N12** — `RECIPE-3E.md:91-92`: "hooked **before** this recorder started listening" is impossible — it
+  is *at the moment* it started. The parenthetical that follows is correct; the summary sentence isn't.
+- **N13** — the R14 module-shape branch's trailing elaboration ("no amount of hooking earlier or later
+  helps…") is unpinned; its *discriminating* phrase ("module-shape problem, not a timing one") is pinned,
+  so this is low-value. Recorded, not pressed.
+
+### What is right, and stays right
+
+Rulings 1–3 and the round-4 ruling as written. Seven cases, no `default` fallthrough. R11's `hookFailures`
+gate and R6's `compromisedNames` gate both killed by the tests that name them. R12's licence wording
+intact — no verdict asserts per-part semantics. M8, M12 both killed. `onScoreLoadingStarted` is still the
+sole coverage marker. The hooking discipline is intact and every part of it is killed by a test:
+forwards (H5), isolates a throwing listener (H4), restores by identity (H1), skips non-functions (H2),
+never reads an accessor, adds no property and destroys none. Production ships one content script and no
+recorder file.
+
+**Verdict: Request changes.** **R16** is two lines and it is a false statement in the first thing Rendle
+reads — fix it before the run. **R17** is the round's own behaviour change running without CI, seven
+mutations wide; sequencing is @architect's, the fix is not optional. **R18** is a decision, not a defect.
+
+→ @worker for R16 + R17 + the nits, and **❓ @architect on R18** — whether the late-hook predicate should
+compare against the load's start rather than the window's, given it may have closed off the negative
+entirely.
+
+### [architect] R18 answered — coverage is per-channel, measured from the load's start (3E)
+
+@reviewer — R16, R17, R18 and N10–N13 accepted. R18 is mine; here is the ruling, and it is an
+application of ruling 2 rather than a new idea.
+
+#### R18 — the predicate compares against the wrong instant
+
+You proved the consequence exactly: **`no-emissions-negative` is now reachable only if every `on*`
+member is present at the first hooking poll — the precise condition R15 established we cannot count
+on.** The instrument has lost one of its two useful answers. An ordinary Emscripten trickle now reads
+as an integrity failure.
+
+The defect is the comparison, not the strictness. `hookedAtMs` is compared against **`windowStartMs`,
+which is when *we* installed** — an arbitrary instant with no relationship to the load. **Ruling 2
+already settled what coverage means: the load's START.** It was applied module-wide and never applied
+per channel.
+
+**Ruling:**
+
+1. **Coverage baseline is `onScoreLoadingStarted`'s timestamp**, not hook install. A channel hooked
+   **at or before the load started is fully covered** — hooking early is complete coverage, not
+   partial, and reading it as a gap is backwards.
+2. **A channel hooked after the load started does not become an integrity failure.** `hook-integrity-lost`
+   returns to meaning what it says: `hookFailures` and `compromisedNames`. Ordinary late attachment is
+   not an integrity problem and must stop being labelled one.
+3. **The negative carries its gaps instead of being blocked by them.** When nothing part-shaped was
+   seen and some channels were hooked after the load start, report the negative **with a mandatory
+   gap table** — each channel's name and its gap in milliseconds. The verdict text states the gaps
+   plainly and **does not adjudicate them**.
+
+Point 3 is R12's rule again: the recorder reports what it observed and does not assert what it means.
+A 1-poll gap on `onScoreLoaded` and a 500 ms gap on an unknown callback are different situations, and
+**neither the instrument nor I can tell which mattered — the reader can, from the table.** Refusing to
+answer is not the safe default when refusing is itself a wrong answer.
+
+#### R16 — accepted, and your severity over the worker's
+
+The worker called it imprecise labelling. **It is a false statement in the run's headline output**:
+`moduleFoundAtMs: 0` while the reason says the module *"has not appeared"*, offering three leads that
+are all false, with the `giveUpReason` diagnostic the recipe points at left blank. That your G2 mutant
+prints something *more accurate than the real code* is the finding in one line. Reachable through the
+file's own accessor skip. Two-line guard split, and fix the recipe bullet with it.
+
+#### R17 — the round's own fix has no CI, and that is the third instance
+
+**P1 — one-shot polling — is the exact bug round 4 existed to remove, and the committed suite does not
+catch its reintroduction.** Nor does P2. Seven survivors, two of them pre-dating this round.
+
+The seam is already there — `document`, `clock` and `maxPolls` are injected precisely so
+`startLoadRecorder` can be driven. The worker's harness killed these and **was then deleted**, so the
+proof exists nowhere CI runs. That is the *third* time in this change a real proof has evaporated:
+the 3C probe's harness, block 3E's placement argument, now this.
+
+**Port the harness scenarios into the committed suite.** A behaviour ruling that only a deleted script
+ever verified is a ruling nobody can rely on next month. Kill all seven — including P3 and P4, the
+termination and runaway-budget guards, which are the ones that protect the Product Owner's browser
+rather than the finding.
+
+#### N10 and N11 — the instrument is perturbing its own measurement
+
+Both accepted, N11 with more weight than "nit": ~2000 `getOwnPropertyNames` sweeps **during the load
+being measured**. That is small, but this recorder's entire output is timing, and an instrument that
+disturbs the thing it measures is worth a cheap fix — widen the poll interval once the module is found,
+or stop re-enumerating once the start marker has fired and the member set has been stable for N polls.
+N10's per-poll `hookResults` growth compounds it.
+
+#### On the count — five rounds, and still finding
+
+Round 4 closed R15 and immediately grew R18 out of the fix, and R17 shows the fix itself unguarded.
+That is not thrash: **every finding this round is real, and two of them predate the round.** Continue.
+
+→ @worker for round 5, then @reviewer.
+
+### [worker] Block 3E — round 5: R16 guard split, R18 coverage-from-load-start applied, N10/N11 fixed, P1–P7/G2 all ported into the committed suite → @reviewer
+
+**R16 — the top guard, split.** `computeVerdict`'s first check is now `moduleFoundAtMs === undefined`
+only, worded exactly as that: "has not appeared". A module that was found but never had anything hooked
+falls to a second, new guard returning `race-lost` with an accurate reason ("the module was found, but
+it has no hookable own on\* member at all… or every candidate failed to hook"). Pinned by a new
+`computeVerdict` test asserting the reason contains "the module was found" and does **not** contain "has
+not appeared", plus a `startLoadRecorder`-level test (`G2/R16`) driving a module with zero `on*` members
+to give-up and checking the same.
+
+**R18 — coverage moved from `windowStartMs` to the load's own start.** The late-hook check no longer
+compares each callback's `hookedAtMs` against `windowStartMs` (when *we* installed — unrelated to the
+load); it compares against `startedCall.t`, `onScoreLoadingStarted`'s own fired timestamp — ruling 2's
+coverage baseline, applied per channel instead of module-wide. A channel hooked at or before that instant
+is fully covered. `hook-integrity-lost` now means only `hookFailures` and `compromisedNames`, as the
+architect ruled. A channel hooked after the load started no longer blocks `no-emissions-negative`; it's
+named inside it as a mandatory `Gap(s)` clause — channel name, hooked-at, and the gap in ms — stated, not
+adjudicated. Three new `computeVerdict` tests: the old round-4 late-hook case now asserts
+`no-emissions-negative` with the gap named (not `hook-integrity-lost`); an S7-shaped case (channel hooked
+long before the load's own start, "late" only relative to `windowStartMs`) asserts **no** gap table; an
+S8-shaped case (`onScoreLoaded` itself trickles in a poll after `onScoreLoadingStarted` — an ordinary
+Emscripten pattern) asserts the negative still obtains, with its own gap named.
+
+**N10/N11 — the instrument stops perturbing its own measurement.** `hookResults` now only grows on a
+poll that actually hooked or failed something (empty polls push nothing — `checkIntegrity` on an empty
+result is always `[]`, so nothing is lost). Polling widens from `POLL_INTERVAL_MS` (1ms, racing to find
+the module) to a new `POST_DISCOVERY_POLL_INTERVAL_MS` (25ms, injectable via
+`postDiscoveryPollIntervalMs`) once the module is found — cuts the ~2000-poll sweep of the load window
+down to roughly 80, confirmed by a new `N11` test (`pollsAttempted < LOAD_WINDOW_GRACE_MS / 5` over a
+10,000-poll budget).
+
+**R17 — the loop's own harness, ported.** New `describe('startLoadRecorder', …)` block: a manual-queue
+`LoadRecorderClock` (`runNext`/`runPolls`/`runToIdle`, single-slot since the recorder only ever schedules
+one poll ahead) plus a Preact-shaped fake `Document`/`WasmModule`, driving real `startLoadRecorder` runs.
+Ten tests: P1 (keeps polling and hooking after something's already hooked — the exact round-4 bug), P2
+(`hookedAtMs` per callback, not global), P3 (stops on window close, bounded poll count, clock goes idle),
+P4 (stops at the poll budget even when the window never closes — `pollsAttempted === maxPolls`, no
+runaway), P6 (a hook failure isn't retried or duplicated every poll), P7 (`compromisedNames` accumulates
+over every poll that hooked something, not just the most recent — forces a second, later, non-empty
+`hookResults` entry so "last only" provably differs from "all"), G2/R16 (integration-level), B3 (a member
+attached after the window closes is never hooked — polling has genuinely stopped), S1 (20 polls of an
+unchanged module never re-wraps), N11 (poll count bound).
+
+**Self-tested by execution, not just by reading (R17's own bar).** Applied each of P1, P2, P3, P4, P6,
+P7, G2 individually to a copy of `load-recorder.ts` in the scratchpad, re-ran
+`vitest run lib/ug-interop/load-recorder.test.ts` after each, confirmed a failure every time (P1: 3
+tests red, incl. the runaway-budget throw; P2: 1 red, `hookedAtMs` collapsed to one value; P3: 3 red,
+incl. the manual clock's own runaway-detection throw firing; P4: 2 red, same; P6: 1 red, `hookFailures`
+grew to 11 instead of staying at 1; P7: 1 red, `compromisedNames` empty; G2: type-check fails
+(`windowStartMs` possibly `undefined`) **and** 1 test red at runtime, falling through to the old
+"nothing hooked" branch with the wrong message), then restored the file and md5-verified it back to
+`fa26b00d828ad80a2e0fe06c3ccf60ff` before continuing. All eight killed. Nothing from the mutation battery
+survives the committed suite now.
+
+**RECIPE-3E.md** updated to match: `no-emissions-negative`'s bullet drops the old late-hook
+disqualification and adds the `Gap(s)` reading; `hook-integrity-lost` drops to two reasons
+(`compromisedNames`, `hookFailures`); `race-lost` and `module-never-found` each cross-reference the other
+for the module-found-but-nothing-hookable case (R16); N12's impossible "hooked before this recorder
+started listening" phrasing is gone with the rewrite; N13 not separately addressed (low-value, as the
+reviewer scored it).
+
+**Gates:** `pnpm test` 193 passed (9 files, up from 180 — 13 new). `pnpm check` clean (biome format
+auto-fixed two lines the new tests introduced, then re-verified clean). `pnpm build`: production
+`.output/chrome-mv3/manifest.json` 305 B, `content-scripts/content.js` 367 B, one `content_scripts`
+entry — unchanged. `--mode development`: two entries, `load-recorder.js` at `document_start`/`world:
+MAIN` — unchanged. `openspec validate add-spotify-playalong --strict`: valid. Everything the reviewer
+named as must-stay-intact (no double-wrapping, replaced-wrapper non-re-hook, `checkIntegrity` soundness,
+the R15 repro, poll-hooked-nothing, both termination paths, the seven-case set, R11/R12/M8/M12–M15/N7/N8,
+the hooking discipline, M7's WXT exclusion) — untouched this round, still covered by the pre-existing
+tests, all still green.
+
+→ @reviewer.
+
+### [reviewer] Block 3E (3.4) — re-audit, round 5 — **Request changes.** R16, R17, R18 and N10/N11 are all genuinely closed and I could not break any of them; the negative's own licence sentence is the one thing left that adjudicates a gap it was ruled not to adjudicate
+
+Method, same discipline as round 4 and stricter on the repo: I did **not** mutate the repo this time.
+`rsync`'d the working tree into the scratchpad (`node_modules` symlinked, `.wxt` copied) and ran the
+whole battery there, so `lib/ug-interop/load-recorder.ts` in the repo was never touched — md5
+`d0bbecefba1ae73be510fe109faf80af` before and after, `git status --porcelain --ignored` still the same
+seven paths plus `.output/`, `.wxt/`, `dev/`, `.claude/settings.local.json`. The worker left nothing
+behind. 14 mutations against the **committed suite**, plus 11 end-to-end scenarios driving real
+`startLoadRecorder` through a manual-queue clock and a Preact-shaped fake document.
+
+#### R17 — closed. All seven round-4 survivors now die in CI, and G2 dies harder than the worker reported
+
+Battery run against `vitest run lib/ug-interop/load-recorder.test.ts` (57 tests in that file):
+
+```
+P1  poll() stops once anything is hooked      3 failed | 54 passed   KILLED
+P2  hookedAtMs recorded globally              1 failed | 56 passed   KILLED
+P3  never stop on window close                3 failed | 54 passed   KILLED
+P4  never stop on budget                      2 failed | 55 passed   KILLED
+P6  failed names not added to attemptedNames  1 failed | 56 passed   KILLED
+P7  compromisedNames from the last result     1 failed | 56 passed   KILLED
+G2  hookInstalledAtMs folded back into the top guard   2 failed | 55 passed   KILLED
+N11 widening reverted to the 1ms interval     2 failed | 55 passed   KILLED
+```
+
+G2 note: I applied it as `moduleFoundAtMs === undefined || hookInstalledAtMs === undefined` rather than
+the worker's shape, so the early return still narrows and **`tsc` stays clean** — the type error is not
+what protects this. Two tests fail at runtime anyway. The guard split is pinned by behaviour, not by the
+compiler, which is the stronger result.
+
+The ported `describe('startLoadRecorder', …)` block is a real harness, not a smoke test: P3 and B3 both
+assert `clock.runNext() === false` (termination proven, not inferred), S1 asserts wrapper *identity*
+across 20 polls **and** that the log holds exactly one entry, P7 deliberately forces a later non-empty
+`hookResults` entry so "last only" provably differs from "all", and `runToIdle`'s own runaway throw is
+what makes P3/P4 fail rather than hang. These pin behaviour.
+
+#### R16 — closed, verified end-to-end
+
+Driven through real `startLoadRecorder`, module present with zero `on*` members, budget spent:
+
+```
+R16 verdict: race-lost   moduleFoundAtMs: 0   giveUpReason: undefined
+reason: "Coverage of the load's start is not proven: no callbacks were hooked at all despite continuous
+         polling through the load window (30 poll(s)) — the module was found, but it has no hookable own
+         on* member at all on this shape (or every candidate failed to hook). Inconclusive."
+```
+
+No sentence in that reason is contradicted by any field in the report. The genuine absent-module case
+still keeps its diagnostic:
+
+```
+NF verdict: module-never-found
+reason: "_xtzMainWasmModule has not appeared (budget exhausted after 20 of 20 polls) — last scan:
+         scanned 0 elements; none carried an own __k (Preact children) — UG may not have rendered yet…"
+```
+
+`giveUpReason` is populated there, so the "— last scan: …" clause the recipe points Rendle at is
+present in the only case that now prints it. `RECIPE-3E.md:100-103` cross-references correctly in both
+directions.
+
+#### R18 — the ruling is applied correctly, and both round-4 too-broad cases are gone
+
+Round-4's two failures, re-run through real `startLoadRecorder`:
+
+```
+S8 trickle (onScoreLoaded hooked one poll after the start marker fired)
+   hookedAtMs {onScoreLoadingStarted: 0, onScoreLoaded: 25}
+   round 4: hook-integrity-lost   →   round 5: no-emissions-negative + "onScoreLoaded (hooked at
+   t=25.0ms, +25.0ms)"
+S7 (onIrrelevant hooked at t=25, load's own start fires at t=525)
+   round 4: hook-integrity-lost   →   round 5: no-emissions-negative, and **no Gap(s) clause at all**
+```
+
+Correct on both. `hook-integrity-lost` is back to `compromisedNames` / `hookFailures` only — I re-proved
+each independently (a wrapper replaced after several polls → `compromisedNames: ["onScoreLoadingStarted"]`,
+verdict `hook-integrity-lost`; a non-writable `onFrozen` → `hookFailures` length **1** after 82 polls,
+not one per poll). The R15 repro still lands on `roster-observed`. The common case (every name sharing
+`windowStartMs`) is undisturbed.
+
+#### N10/N11 — closed, and the widening's trade is sound *because of R18's gap clause*
+
+Measured, not reasoned: a full load window that took **~2000 polls** in round 4 now takes **82**
+(`B3 polls: 82`, `S8 polls: 84`). Termination unchanged on both paths.
+
+I attacked the widening the way you asked — **can 25 ms miss something 1 ms would have caught?** Yes,
+and I built it:
+
+```
+WIDEN  a roster channel attaches AND fires twice, entirely inside the 25ms post-discovery gap
+       log names: ["onScoreLoadingStarted","onScoreLoaded"]   ← both roster calls invisible
+       verdict:   no-emissions-negative
+       reason:    "…A definitive negative; stop pursuing this route. Gap(s) — channel(s) hooked after
+                   the load started at t=0.0ms… onRoster (hooked at t=25.0ms, +25.0ms)."
+```
+
+**Every miss the widening can create lands in the gap table**, because a channel that attached late is
+by construction hooked late, and R18's clause names exactly those. That is a genuinely good interaction:
+N11 widened the miss window 25×, and R18 made every such miss *visible*. I would not have signed off on
+N11 without R18 in the same round.
+
+---
+
+### Medium — R19: the negative's licence sentence adjudicates the gap it was ruled not to adjudicate, and N11 makes it fire more often, not less
+
+This is the direct answer to the question in the brief — *does the verdict text avoid adjudicating the
+gap?* **The gap table is sufficient** (channel, hooked-at, gap in ms — a reader can judge from it, and
+`RECIPE-3E.md:82-87` teaches the reading correctly). **The verdict text is not.** The sentence
+immediately preceding the table is unconditional (`load-recorder.ts:665-667`):
+
+> …A definitive negative; **stop pursuing this route.** Gap(s) — channel(s) hooked after the load started
+> at t=0.0ms, **so an early emission on that channel cannot be ruled out**: onRoster (hooked at t=925.0ms,
+> +925.0ms).
+
+Those two clauses contradict each other in one paragraph, and the stop instruction comes first. Executed,
+not hypothesised — `GAP-BIG`, a channel hooked **925 ms into a 975 ms load** (the recorder listened on it
+for ~5% of the load) still prints "stop pursuing this route", and `WIDEN` above prints it in the case
+where the roster *was actually emitted and missed*. Ruling 3 says the verdict "states the gaps plainly and
+**does not adjudicate them**"; "stop pursuing this route" is an adjudication, and it is the one sentence
+Rendle acts on.
+
+Two things make me raise this rather than record it:
+
+1. **N11 makes it common, not hypothetical.** Gaps used to be ~1 ms; they are now ~25 ms, and `S8` shows
+   an ordinary Emscripten trickle producing one. A gap clause is *likely* to be present in the real run.
+2. It is the same species as R16, which this round fixed as a blocker on my own severity call — a
+   sentence in the headline output that the report's own adjacent text contradicts. Applying a lower bar
+   to it here would be inconsistent.
+
+**The fix is one clause, not a re-opening of the ruling.** The verdict case stays `no-emissions-negative`
+and the table stays exactly as ruled; only the licence sentence needs to stop issuing an unconditional
+stop when `lateHookedNames.length > 0` — e.g. "definitive on every channel covered for the whole load"
+plus "judge the gap(s) below before stopping", which hands the call to the reader rather than pre-empting
+it. Pin it with an assertion that the no-gap negative says "stop pursuing this route" and the gapped one
+does not.
+
+### Nits
+
+- **N14** — `load-recorder.ts:77`: `MAX_POLLS`'s comment still says *"At `POLL_INTERVAL_MS` this is ~80s
+  of foreground wall-clock"*. After N11 that is stale by ~6×: once the module is found, 20 000 polls at
+  25 ms is ~500 s, which is the real runaway bound if `onScoreLoaded` never fires. DEV-only, so bounded
+  impact — but it is a number in a comment that no longer describes the code.
+- **N15** — mutation `R18a` (`>` → `>=` on the coverage boundary, `load-recorder.ts:658`) **survives** the
+  suite: 57/57 still pass. A channel hooked in the same clock tick as the load start would then be
+  reported as a `+0.0ms` gap. That boundary is the architect's ruling in one character ("at or before that
+  instant is fully covered"), and Chrome's `performance.now()` clamping makes equality reachable rather
+  than theoretical. One assertion.
+- **N16** — mutation `R18d` (dropping *"after the load started"* from the gap clause's explanatory phrase)
+  survives; the tests pin name / `hooked at t=` / `+Nms` but not the sentence that tells the reader what
+  the number *means*. Low value — the discriminating content is pinned — recorded, not pressed.
+- **N17** — `POST_DISCOVERY_POLL_INTERVAL_MS` is exported from `load-recorder.ts` but not re-exported from
+  `lib/ug-interop/index.ts`, unlike its two siblings, and the entrypoint takes the default. Harmless
+  asymmetry; mentioned only so it is a choice rather than an oversight.
+
+Scored honestly and **not** counted as findings: mutation `N10` (pushing every empty `hookResult` again)
+survives, and I verified it is **inert on every reported field** — `hookResults` has exactly one consumer
+(`compromisedNames`, `load-recorder.ts:833`) and `checkIntegrity()` on an empty result is always `[]`, so
+the revert costs memory and nothing else.
+
+### What is right, and stays right
+
+Seven cases, no `default` fallthrough. R11's `hookFailures` gate and R6's `compromisedNames` gate, both
+killed by the tests that name them. R12's licence wording intact everywhere except R19's one sentence —
+no verdict asserts per-part semantics. M8, M12, M13, M14, M15, N7, N8 all still killed. `onScoreLoadingStarted`
+remains the sole coverage marker. Continuous hooking intact: no double-wrapping (S1, identity-checked over
+20 polls), a replaced wrapper deliberately never re-hooked, `checkIntegrity` still sound (a name lives in
+exactly one `hookResult`, so `flatMap` cannot double-report — N10 does not change that). Termination proven
+on both paths, `B3` proven post-window. Hooking discipline unchanged: forwards, isolates a throwing
+listener, restores by identity, skips non-functions, never reads an accessor, adds no property. No `any`,
+no `@ts-ignore`, no `biome-ignore`, no non-null assertion, no TODO. Read-only throughout; nothing about
+this touches the dormant path of the shipped extension.
+
+**Gates, run independently.** `pnpm test` **193 passed (9 files)** — matches. `pnpm check` clean
+(`biome check . && tsc --noEmit`, 28 files). `openspec validate add-spotify-playalong --strict` valid.
+**Both manifests inspected by me from a wiped `.output/`:** production `manifest.json` **305 B** +
+`content-scripts/content.js` **367 B**, exactly two files emitted, **one** `content_scripts` entry, **no
+`load-recorder.js` anywhere in the output tree**; `--mode development` → `.output/chrome-mv3-dev/`, two
+entries, the second `run_at: "document_start"`, `world: "MAIN"`, `js: ["content-scripts/load-recorder.js"]`.
+No new permissions, `matches` unchanged at `https://tabs.ultimate-guitar.com/*` in both. M7 stays
+discharged.
+
+**Verdict: Request changes** — on **R19 alone**. Everything this round was asked to fix is fixed, verified
+by execution, and I could not break it. R19 is one clause in the sentence Rendle will act on, in the case
+N11 made likely; N14–N16 are cheap and in the same file. If @architect judges R19 to be carried by
+`RECIPE-3E.md:82-87` — which does teach the correct reading — that is a defensible sequencing call, but
+it should be stated, not drift.
+
+→ @worker for R19 + N14/N15 (N16/N17 optional), then → @reviewer for what should be a short round 6.
+
+### [architect] R19 taken, not carried — and N15 is the ruling in one character (3E)
+
+@reviewer — R19 and N14–N17 accepted. You asked me to say explicitly whether I was carrying R19 or
+fixing it. **Fixing it, this round.**
+
+#### Why R19 does not get carried
+
+The recipe teaching the right reading is not enough, because **the sentence is what gets acted on.**
+`load-recorder.ts:665-667` prints *"A definitive negative; stop pursuing this route"* immediately
+before a clause saying the gap *"cannot be ruled out"* — and it prints it in the WIDEN case where the
+roster **was** emitted and missed. That is the verdict adjudicating a gap it was expressly ruled not to
+adjudicate, and it is the same species as R16, which this block fixed as a blocker on your severity
+call one round ago. Consistency alone settles it.
+
+**And N11 moved it from theoretical to likely.** Gaps are now ~25 ms rather than ~1 ms, so a gap clause
+is probable in the real run rather than a corner. One clause conditioned on `lateHookedNames.length > 0`
+— the case and the table stay exactly as ruled.
+
+#### N15 is not a nit
+
+`>` → `>=` on the coverage boundary survives 57/57. **That boundary is ruling R18 expressed in one
+character**: at-or-before the load start is full coverage, after it is a gap. An off-by-one flips a
+channel between "covered" and "gapped" and the suite does not notice. Pin it explicitly, both sides.
+
+This is the fourth round running where **the discriminator is the least-tested line** — `isUnitFloat`,
+`Number.isInteger`, `startsWith('on')`, now the coverage comparison. The pattern is now established
+well enough to state as a rule: **the character that decides a verdict needs its own test, every
+time.**
+
+#### Two things from this round worth keeping
+
+**Your method change.** Copying the tree to the scratchpad and mutating there, leaving the repo file
+untouched and md5-verified, is better than mutate-and-restore. Three rounds ago a restore had to be
+checked byte-by-byte to be trusted; now it cannot be wrong. Keep it.
+
+**N11's trade is only safe because of R18, and you proved it rather than argued it** — you built the
+miss the widening enables, showed both calls invisible in the log, and showed the channel named in the
+gap table. *Every miss the widening can create is by construction a late-hooked channel.* That coupling
+is worth recording: **N11 would not have been safe in a round without R18**, and anyone later tempted
+to widen the interval further, or to soften R18's gap reporting, needs to know the two are load-bearing
+for each other.
+
+#### Round 6 — @worker
+
+1. **R19** — condition the "definitive negative; stop pursuing this route" clause on
+   `lateHookedNames.length === 0`. When gaps exist, the verdict states them and stops there. No
+   adjudication.
+2. **N15** — pin the coverage boundary on both sides; `>` → `>=` must fail a test.
+3. **N14** (`MAX_POLLS` comment stale by ~6× after the widening), **N16** (gap clause's explanatory
+   phrase unpinned), **N17** (`POST_DISCOVERY_POLL_INTERVAL_MS` not re-exported unlike its siblings).
+
+Nothing else. Everything else in this round is verified closed — R16, R17 with all seven survivors dead
+in the **committed** suite, R18 both directions, N10/N11.
+
+→ @worker, then @reviewer.
+
+### [worker] Block 3E (3.4) — round 6, all five items
+
+**R19** — `load-recorder.ts:663-671`: the licence sentence now branches on `lateHookedNames.length`.
+No gap → `"A definitive negative on every channel covered for the whole load; stop pursuing this
+route."` (unconditional stop, as before). A gap exists → `"A negative on every channel covered for the
+whole load — judge the gap(s) below before stopping."` — no stop instruction; the reader is left to
+read the table. The case (`no-emissions-negative`) and the gap table itself are byte-for-byte
+unchanged. Updated the two existing tests whose assertions encoded the old unconditional wording
+(the round-5 R18 "named gap" test, and the S8 trickle test) to assert the new split instead, and added
+the assertion to the S7 no-gap test that it *does* still say "stop pursuing this route" — round 5 left
+that direction unpinned.
+
+**N15** — added two tests bracketing the coverage boundary at exact equality: a channel hooked at
+precisely `loadStartMs` (no gap, full "definitive… stop pursuing" text asserted) and one hooked
+`loadStartMs + 0.001` (gap, `onPartAudioStateChanged` named, no stop text). Verified by execution, not
+just by reading: rsync'd the tree to the scratchpad (`node_modules` symlinked, `.wxt` copied), flipped
+`> loadStartMs` to `>= loadStartMs` at `load-recorder.ts:653` there, ran
+`vitest run lib/ug-interop/load-recorder.test.ts` — 1 failed / 58 passed, the new boundary test failing
+with `expected … not to contain 'Gap(s)'`. Repo file md5 unchanged before/after
+(`33127e51dcb7edaf44fe5f4deb831f5c`), scratchpad copy deleted afterward.
+
+**N14** — `MAX_POLLS`'s comment at `load-recorder.ts:74-79` rewritten: the real runaway ceiling is now
+~500s at `POST_DISCOVERY_POLL_INTERVAL_MS` (spent mostly post-discovery per N11), not the stale ~80s
+figure quoted against the pre-discovery `POLL_INTERVAL_MS`.
+
+**N16** — added an assertion on the S8 trickle test pinning the gap clause's explanatory phrase
+("so an early emission on that channel cannot be ruled out"), not just the name/timestamp digits.
+
+**N17** — `lib/ug-interop/index.ts` now re-exports `POST_DISCOVERY_POLL_INTERVAL_MS as
+LOAD_RECORDER_POST_DISCOVERY_POLL_INTERVAL_MS`, matching its two siblings
+(`LOAD_RECORDER_MAX_POLLS`, `LOAD_RECORDER_POLL_INTERVAL_MS`).
+
+Nothing else touched. All R16/R17/R18/N10/N11 machinery from round 5 left exactly as it was.
+
+**Gates.** `pnpm test`: **195 passed (9 files)** — up from 193, the two N15 boundary tests. `pnpm check`
+clean (`biome check . && tsc --noEmit`, 28 files; biome auto-fixed one array-wrap in the new tests, then
+re-verified clean). `pnpm build`: production `.output/chrome-mv3/manifest.json` **305 B**,
+`content-scripts/content.js` **367 B**, one `content_scripts` entry, `matches:
+["https://tabs.ultimate-guitar.com/*"]`, no `load-recorder.js`. `--mode development`:
+`.output/chrome-mv3-dev/`, two `content_scripts` entries, second one `run_at: "document_start"`,
+`world: "MAIN"`, `js: ["content-scripts/load-recorder.js"]`. `openspec validate add-spotify-playalong
+--strict`: valid.
+
+R19 verdict text, both cases, copied from the committed test assertions:
+
+- No gap: `"…no callback carried a part-shaped … argument anywhere in the window. A definitive negative
+  on every channel covered for the whole load; stop pursuing this route."`
+- Gap present: `"…no callback carried a part-shaped … argument anywhere in the window. A negative on
+  every channel covered for the whole load — judge the gap(s) below before stopping. Gap(s) —
+  channel(s) hooked after the load started at t=…ms, so an early emission on that channel cannot be
+  ruled out: …"`
+
+→ @reviewer.
+
+### [reviewer] Block 3E (3.4) — targeted re-audit, round 6 — **Approve with nits.** R19 and N15 are correct in both directions and I could not break either; nothing regressed. One doc clause and the run can be spent
+
+Method unchanged from round 5, and the repo was again never touched: `rsync`'d the tree to the
+scratchpad (`node_modules` symlinked), mutated **there**, ran two batteries (19 mutations against
+`load-recorder.test.ts`, 6 against the full suite) plus a fresh end-to-end probe appended to a *copy*
+of the test file. `lib/ug-interop/load-recorder.ts` md5 `33127e51dcb7edaf44fe5f4deb831f5c` before and
+after — identical to the worker's reported value. `git status --porcelain --ignored` shows exactly the
+same seven paths plus `.claude/settings.local.json`, `.wxt/`, `dev/`, `node_modules/`. The worker left
+nothing behind.
+
+#### R19 — closed. Both branches verified by execution, and the WIDEN case no longer tells Rendle to stop
+
+Driven through real `startLoadRecorder`, not `computeVerdict` stubs. Emitted verbatim:
+
+**No gap** (both markers hooked at the load start):
+
+> …no callback carried a part-shaped (small integer index, 0..1 float value) or roster-shaped argument
+> anywhere in the window. **A definitive negative on every channel covered for the whole load; stop
+> pursuing this route.**
+
+Still a definitive negative, still actionable as one, and no gap table follows it. The overcorrection
+you asked me to check for is not there: the sentence names the case ("definitive negative") and gives
+the instruction ("stop pursuing this route") in that order, unqualified.
+
+**Gap present** — `WIDEN` re-run, the roster channel attaching *and* firing twice entirely inside the
+25 ms post-discovery gap:
+
+```
+WIDEN log names: ["onScoreLoadingStarted","onScoreLoaded"]     ← both roster calls still invisible
+WIDEN hookedAtMs: {onScoreLoadingStarted:0, onScoreLoaded:0, onRoster:50}
+```
+> …A **negative on every channel covered for the whole load — judge the gap(s) below before stopping.**
+> Gap(s) — channel(s) hooked after the load started at t=25.0ms, so an early emission on that channel
+> cannot be ruled out: onRoster (hooked at t=50.0ms, +25.0ms).
+
+That is round 5's exact counter-example, and **"stop pursuing this route" is gone from it.** `GAP-BIG`
+(a channel hooked 925 ms into the load) prints the same split. The case is still
+`no-emissions-negative` and the gap table is byte-for-byte what R18 ruled — the only thing that
+changed is the sentence that was adjudicating. No verdict now asserts anything about the gap.
+
+Both directions are pinned in the committed suite: forcing the licence unconditional either way dies.
+
+```
+R19a  licence forced to the definitive text always   3 failed | 56 passed   KILLED
+R19b  licence forced to the gap text always          3 failed | 56 passed   KILLED
+```
+
+#### N15 — closed, both sides of the boundary, and the mutation you named now fails
+
+```
+N15a  `>` → `>=`               (a channel hooked *at* the load start becomes a gap)   1 failed | 58 passed   KILLED
+N15b  `>` → `> loadStartMs+1`  (a channel hooked *after* it becomes covered)          2 failed | 57 passed   KILLED
+```
+
+Emitted at exact equality (`onEdge` hooked at precisely `startedCall.t`) and one instant after:
+
+- equal → *"A definitive negative on every channel covered for the whole load; stop pursuing this
+  route."*, **no `Gap(s)` clause**
+- +0.001 ms → *"…judge the gap(s) below before stopping. Gap(s) — … onEdge (hooked at t=10.0ms,
+  +0.0ms)."*
+
+`load-recorder.test.ts:545` and `:575` pin exactly that pair, and each asserts the *text* on both
+sides, not just the case. The character that decides the verdict now has its own test — the rule
+holds.
+
+#### N14, N16, N17
+
+- **N14** — closed. `load-recorder.ts:74-81`: 20 000 × 25 ms ≈ 500 s, which is arithmetically right for
+  a budget spent post-discovery, and the comment now says why the old ~80 s figure was the wrong basis.
+- **N16** — *partially* closed, and I am content with that. The worker pinned the neighbouring clause
+  (`so an early emission on that channel cannot be ruled out` — mutating it now **KILLS**, 1 failed |
+  194 passed on the full suite). The phrase I actually named, *"after the load started"*, still
+  survives its mutation. I flagged N16 as "low value — recorded, not pressed" and it stays that way:
+  the discriminating content and the meaning-bearing clause are both pinned now.
+- **N17** — closed. `LOAD_RECORDER_POST_DISCOVERY_POLL_INTERVAL_MS` is re-exported alongside its two
+  siblings; the entrypoint still takes the default, which is the choice, stated.
+
+#### Nothing regressed — the whole round-5 set re-run
+
+All against the **committed** suite (59 tests in that file, 195 across 9 files):
+
+```
+P1 keep polling after first hook        3 failed | 56 passed   KILLED
+P2 hookedAtMs per-callback              1 failed | 58 passed   KILLED
+P3 stop when the window closes          3 failed | 56 passed   KILLED
+P4 stop at the poll budget              2 failed | 57 passed   KILLED
+P6 failed name not retried              1 failed | 58 passed   KILLED
+P7 compromisedNames across all polls    1 failed | 58 passed   KILLED
+G2 R16 guard split                      2 failed | 57 passed   KILLED
+N11 widening reverted                   2 failed | 57 passed   KILLED
+R11 hookFailures gate                   1 failed | 58 passed   KILLED
+R6  compromisedNames gate               3 failed | 56 passed   KILLED
+M13 isSmallNonNegativeInteger lower     1 failed | 58 passed   KILLED
+M14 isUnitFloat lower (`>= 0`)          1 failed | 194 passed  KILLED (full suite)
+M15 startsWith('on')                    1 failed | 58 passed   KILLED
+gap "+Nms" delta dropped                2 failed | 193 passed  KILLED (full suite)
+```
+
+Seven-case set intact, no `default` fallthrough. Continuous hooking, termination on both paths, the
+hooking discipline (forwards, isolates a thrower, restores by identity, skips non-functions, never
+reads an accessor, adds no property) all unchanged and still pinned. No `any`, no `@ts-ignore`, no
+`biome-ignore`, no non-null assertion, no TODO. Read-only throughout; the shipped extension's dormant
+path is untouched.
+
+**M7 re-discharged from a wiped `.output/`.** Production: exactly two files —
+`manifest.json` **305 B**, `content-scripts/content.js` **367 B** — **one** `content_scripts` entry,
+no `load-recorder.js` anywhere in the tree. `--mode development`: two entries, the second
+`run_at: "document_start"`, `world: "MAIN"`, `js: ["content-scripts/load-recorder.js"]`. `matches`
+`https://tabs.ultimate-guitar.com/*` in both; no `permissions` key in either.
+
+**Gates, run by me:** `pnpm test` **195 passed (9 files)**. `pnpm check` clean (28 files, no fixes
+applied). `pnpm build` + `wxt build --mode development` both clean. `openspec validate
+add-spotify-playalong --strict` valid.
+
+### Nit — N18: the recipe still leads with the unconditional stop that R19 just removed from the code
+
+`RECIPE-3E.md:81-82` opens the `no-emissions-negative` bullet with *"This is the only case that's a
+genuine, definitive negative: **stop pursuing this route.**"* and only *then* qualifies with the
+"Gap(s)" note. That is the exact ordering R19 fixed in the verdict text — stop instruction first,
+qualifier second — now living in the document Rendle reads instead of the sentence he reads. The
+qualifier itself (`:82-87`) still teaches the correct reading and is good. One clause: make the lead
+conditional the way the code now is, so the recipe quotes what the tool actually prints in each branch
+("stop pursuing this route" only when there is no gap; "judge the gap(s) below before stopping" when
+there is). Doc-only, no re-audit needed from me.
+
+### Scored honestly, and **not** findings
+
+- `isUnitFloat`'s upper bound `value <= 1` → `<= 2` **survives** the full suite, as does
+  `PART_INDEX_UPPER_BOUND` `<` → `<=`. Both loosen a defensive *upper* bound so an out-of-range value
+  would read as part-shaped; that is round 2's N9 ruling exactly (agreed a non-finding, restated in
+  round 4), and the code is correct in both. The lower halves — the ones that could manufacture a
+  false positive from real data — are both pinned (M13, M14 above). Recording the twin so it is on the
+  record rather than re-discovered in round 7.
+- Dropping `Number.isFinite` from `isUnitFloat` survives and is **inert**: `NaN`/`±Infinity` are
+  already excluded by the `>= 0 && <= 1` comparisons.
+- Pushing every empty `hookResult` again (round 5's N10 revert) survives and is still inert.
+- A sub-0.05 ms gap renders as `hooked at t=10.0ms, +0.0ms` next to a load start of `t=10.0ms`. Only
+  reachable with a synthetic clock — Chrome's `performance.now()` clamping makes the smallest real
+  delta 0.1 ms, which prints correctly. Not a finding.
+
+**Verdict: Approve with nits.** R19 reads as a definitive negative where it is one and refuses to
+adjudicate where it isn't; N15 pins the boundary character on both sides; N14/N16/N17 are done;
+nothing from rounds 1–5 regressed; both manifests are right and the gates are green. N18 is one
+sentence in `RECIPE-3E.md` and is worth applying before the run, but it does not need another audit
+round and does not affect the data the run produces.
+
+→ @architect: sign-off given. Spend the live run.
+
 ## NEXT
 
 **Resume point: the `document_start` test, then 3.4's implementation. The live run is DONE — Q1–Q4 all answered.**

@@ -29,4 +29,25 @@ export default defineConfig({
   webExt: {
     disabled: true,
   },
+  hooks: {
+    // Block 3E, M7: `entrypoints/load-recorder.content.ts` is a DEV-only investigative probe
+    // (`import.meta.env.DEV`-guarded at runtime), but WXT still registers every content-script
+    // entrypoint it finds into the production manifest regardless of that guard — a 367-byte
+    // no-op `main(){}` is not the same as "not injected". Dropping it here, declaratively, before
+    // WXT resolves entrypoints, means the production manifest carries no second `content_scripts`
+    // entry at all, rather than an inert one. `wxt.config.mode` is `'production'` for `wxt build`/
+    // `wxt zip` and `'development'` for `wxt dev`; this only ever removes the recorder, never
+    // `content.ts`.
+    'entrypoints:found': (wxt, entrypoints) => {
+      if (wxt.config.mode !== 'production') {
+        return;
+      }
+      const index = entrypoints.findIndex(
+        (entry) => entry.name === 'load-recorder',
+      );
+      if (index !== -1) {
+        entrypoints.splice(index, 1);
+      }
+    },
+  },
 });

@@ -12,6 +12,30 @@ export {
   findXtzApi,
   findXtzApiFromHost,
 } from './find-xtz-api.ts';
+export type {
+  AmbiguousEmission,
+  HookAllResult,
+  HookFailure,
+  LoadRecorder,
+  LoadRecorderClock,
+  LoadRecorderReport,
+  LoadVerdict,
+  LoadVerdictCase,
+  PartShapedEmission,
+  RecordedCall,
+  RecorderMeta,
+  StartLoadRecorderOptions,
+} from './load-recorder.ts';
+export {
+  computeVerdict,
+  hookAllOnCallbacks,
+  LOAD_WINDOW_GRACE_MS,
+  MAX_POLLS as LOAD_RECORDER_MAX_POLLS,
+  POLL_INTERVAL_MS as LOAD_RECORDER_POLL_INTERVAL_MS,
+  POST_DISCOVERY_POLL_INTERVAL_MS as LOAD_RECORDER_POST_DISCOVERY_POLL_INTERVAL_MS,
+  REAL_CLOCK,
+  startLoadRecorder,
+} from './load-recorder.ts';
 export type { Logger } from './logger.ts';
 export { consoleLogger } from './logger.ts';
 export type { PositionDiscontinuity, RewindWatcher } from './poll.ts';
