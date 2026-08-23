@@ -11131,9 +11131,46 @@ finding set trustworthy months from now.
 
 ## NEXT
 
-**Resume point: task 3.4 — the last open item in group 3. It needs a live session.**
-Branch `change/add-spotify-playalong`, working tree clean, **16/46 ticked**, **17 commits ahead of `main`, none pushed** (no upstream set).
+**Resume point: task 3.4 — the probe is built, reviewed and committed. The live run is the next action, and it is the Product Owner's.**
+Branch `change/add-spotify-playalong`, working tree clean, **16/46 ticked**, **18 commits ahead of `main`, none pushed** (no upstream set).
 No background agents running. No `supervisor` role in this repo — only `worker` and `reviewer`.
+
+### ▶ The run — what happens next
+
+`spike/RECIPE-3.4.md` is the whole procedure; `spike/mute-probe.js` is the instrument. **Reviewer
+signed off round 7.** The run answers Q1 (which call silences the MIDI default), Q2 (whether it freezes
+the clock 3.3 reads), Q3 (backing-track position reporting), Q4 (a `PRO`/`CHORDS` toggle through 3.5's
+`onFailure`) in one sitting: **five page loads, four judgments, zero refusals.**
+
+Findings survive reloads via `sessionStorage`; `report()` at the end is the finding set. **Nothing is
+ticked and no 3.4 code is written until the run reports back** — and the findings are expected to
+revise `design.md` (Open Question 1 still records `setGeneralVolume` as the mute, which is refuted).
+
+### Block 3C — seven rounds, and what they cost to learn
+
+Every blocker from R6 onward was found by **executing** the probe, never by reading it. Keep this
+method for anything that measures.
+
+- **The in-page restore subsystem was deleted, not fixed.** It produced a blocker in three consecutive
+  rounds under three different implementations — guessed getter names (failed closed), guessed
+  setter/accessor pairing (failed **open**, self-verifying), then a proof value of `0` that every
+  derived accessor collapses to. It existed only to save one page reload. **When the same subsystem
+  fails three times under three designs, stop requiring it.**
+- **The rule that closed the series: a guard's lifetime must match the fact it guards — neither
+  shorter nor longer.** Four defects were one defect: page mutation guarded by closure state (R10), a
+  run-scoped payload with no run identity (R8), a baseline gate colliding with a duplicate-label guard
+  (R9), and a page-lifetime gate outliving its run-lifetime evidence (M13). The last one was
+  *predicted in the ruling's own prose and still shipped* — a prediction that doesn't reach the code
+  prevents nothing.
+- **`xtzApi` is a class instance: 20 own, 79 prototype.** `Object.hasOwn` reports its methods absent.
+  Use `hasOwn` only for `_xtzMainWasmModule`'s own callbacks, `typeof obj[name]` for `xtzApi` — the
+  split production already makes.
+- **Print the denominator, not just the numerator.** Counting responses rather than requests issued
+  means an engine that goes quiet leaves no trace. A denominator absent is a denominator assumed.
+- **A recipe is part of the instrument.** R9 stalled the run at pass 2 while every line of code was
+  correct; it only appeared by typing the recipe literally. The recipe now carries its own acceptance
+  check.
+
 
 ### Closed
 
