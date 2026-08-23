@@ -13484,58 +13484,152 @@ round and does not affect the data the run produces.
 
 → @architect: sign-off given. Spend the live run.
 
+### [architect] LIVE RUN 3E — the un-mute blocker is CLOSED, by a callback nobody was hunting
+
+Product Owner ran the recorder on a fresh load of `another-brick-in-the-wall-part-2-official-1963511`.
+**Verdict: `partial-part-state`. The real answer was in `ambiguousEvidence`, exactly where the design
+put it.**
+
+#### The finding — `onScoreLoaded` ships the whole roster, with volumes
+
+`onScoreLoaded`'s **second argument is a JSON string** carrying the complete part list, emitted
+**in-window at t=1027.6 ms** (window 504.5–3027.6):
+
+| num | partName | volume | mute | show |
+| --- | --- | --- | --- | --- |
+| 0 | Vocal | 1.0 | 0 | 0 |
+| 1 | Lead Guitar | 0.7952755689620972 | 0 | 0 |
+| 2 | Additional Guitar | 0.7952755689620972 | 0 | 1 |
+| 3 | Rhythm Guitar 1 | 0.7322834730148315 | 0 | 0 |
+| 4 | Rhythm Guitar 2 | 0.748031497001648 | 0 | 0 |
+| 5 | **Bass Guitar** | **1.0** | 0 | 0 |
+| 6 | Synth | 0.7086614370346069 | 0 | 0 |
+| 7 | Strings | 0.7165354490280151 | 0 | 0 |
+| 8 | Tambourine | 0.6535432934761047 | 0 | 0 |
+| 9 | Drums | 0.4881889820098877 | 0 | 0 |
+
+**`setSynthMuted(false)` now has a source of truth.** The blocker recorded in decision 12 is closed.
+
+#### The hypothesis this block was built on was WRONG — and that is the point
+
+**`onPartAudioStateChanged` never fired during the load.** `firstEmissionMsSinceHook` is `null` for it
+across 110 polls. The premise — *"a document_start hook may catch UG initialising its parts on that
+callback"* — is **refuted**. Had the recorder answered only the question as posed, this run would have
+returned a definitive negative and we would have abandoned a route that works.
+
+**It didn't, because ruling 3 and R12 forbade it from claiming what it could not know.** Shape
+classification cannot read a JSON string, so the recorder declined to call it a roster, filed it under
+`ambiguousEvidence`, and said *"look here — neither a settled stop nor a settled go."* A human looked,
+and the answer was there.
+
+**Six rounds of hardening produced an instrument that was right about a question it was built on a
+wrong assumption about.** That is the whole argument for reporting evidence over verdicts, and for
+`partial-part-state` existing at all — it was added in round 2 to hold R1's one-part case, and it
+caught something nobody anticipated.
+
+#### What 3.4 now has
+
+- **The part count is 10** (`num` 0–9). `setPartVolume` accepting 64 indices without a throw is
+  confirmed as **silent out-of-range tolerance**, not a roster — as suspected in the 3C run.
+- **`onPlayablePartsChanged` fired `"[0,1,2,3,4,5,6,7,8,9]"`** (t=1105.5) — a JSON string, same pattern
+  as `onScoreLoaded`. Relevant if `setPlayableParts` is ever revisited.
+- **Volumes are 0–1 floats**, matching decision 12 and the 3C fader observation.
+- **General volume is 0.8**, echoed by `onGeneralAudioStateChanged([0.8, 0, 0])`.
+
+**Caveat that must survive into 3.4's brief:** the JSON's volumes are the **load-time** values. A user
+who moves a fader afterwards is reported only by `onPartAudioStateChanged`. **The complete design is
+both: the roster from `onScoreLoaded` as the baseline, updated by `onPartAudioStateChanged` as changes
+arrive.** Neither alone is sufficient — the first goes stale, the second has no starting point.
+
+#### ⚠ `design.md` decision 9 is REFUTED — `onPlaybackStatusChanged` emitted `2`
+
+At **t=1011.2**, during load: `onPlaybackStatusChanged(2)`. Decision 9 states the transport is strictly
+two-state, and `transport.ts` rejects anything else:
+`"unrecognised transport signal 2; UG measured only 0 and 1"`.
+
+**It fails safely** — a `logger.warn`, no crash, no state change, and the B1 guards hold. The decision
+is nonetheless wrong as written, and this is the **sixth** group-1 finding to prove narrower than the
+live page. `2` was observed once, at load, before playback — a "loaded/ready" or "stopped" signal is
+plausible, **but nothing here identifies it and it is not to be modelled on a guess.** Record the
+observation; leave the meaning open.
+
+#### Carried to groups 6 and 7 — the JSON is rich
+
+`onScoreLoaded`'s metadata also carries `duration: 205.0`, `startTempoBpm: 104`, `nmeasures: 89`,
+`key: 0`, `npages: 1`, `nstaves: 18`, `ntracks: 72`, `initialTrack: [2]`, plus **`marks`** (song
+sections with times — Verse 1, Chorus, Verse 2, Chorus, Solo) and **`chords`** with millisecond
+timings. Directly relevant to `alignment-calibration` (a tempo/section map without computing one) and
+`key-matching` (`key: 0`). **Not this block's to use** — recorded so groups 6 and 7 do not re-derive it.
+
+#### Recorder behaviour, live
+
+110 polls, module found at 504.4 ms, **all 29 `on*` members hooked at 504.5 ms** — one pass, no late
+arrivals, `hookFailures: []`, `compromisedNames: []`. Coverage proven: `onScoreLoadingStarted` at
+630.7 ms, comfortably after the hook, so **no gap clause and no `race-lost`**. The continuous-hooking
+machinery from rounds 4–5 was not exercised by this load; it remains the guard for the load where the
+trickle is slower, which is exactly why R15 argued it was the likeliest case rather than the rarest.
+
 ## NEXT
 
-**Resume point: the `document_start` test, then 3.4's implementation. The live run is DONE — Q1–Q4 all answered.**
-Branch `change/add-spotify-playalong`, working tree clean, **16/46 ticked**, **19 commits ahead of `main`, none pushed** (no upstream set).
+**Resume point: 3.4's implementation — the last open task in group 3. Every question it needed is now answered.**
+Branch `change/add-spotify-playalong`, working tree clean, **16/46 ticked**, **22 commits ahead of `main`, none pushed** (no upstream set).
 No background agents running. No `supervisor` role in this repo — only `worker` and `reviewer`.
 
-### ▶ Next action — the un-mute blocker, and it needs one more short live check
+### ▶ Next action — implement 3.4, no live run required first
 
-**3.4's mechanism is settled** (`design.md` decision 12): `setPartVolume(part, 0)`, confirmed by ear,
-clock intact. **What is not settled is un-muting.** There is no getter for part volumes, and
-`onPartAudioStateChanged` fires only for parts that *change*, so a fresh `attach()` has nothing to
-restore.
+Both live runs are done. The mechanism and its reversal are both established:
 
-**Product Owner ruling: test `document_start` before implementing 3.4.** Score chunks load
-asynchronously *after* the page, and `onScoreLoadingStarted`/`onScoreLoaded` exist — so a content
-script installed at `document_start` may hook early enough to catch the initial per-part roster. If it
-does, restore is exact and the blocker vanishes. **Untested. Build nothing on it until it is.**
+- **Mute:** `setPartVolume(part, 0)` across all parts — confirmed **by ear**, clock intact.
+- **Un-mute:** the roster from **`onScoreLoaded`'s JSON** as the baseline, updated by
+  **`onPartAudioStateChanged`** as changes arrive. **Both are required**; the first goes stale, the
+  second has no starting point.
 
-Restoring to a guessed 1.0 is **rejected** — it discards a custom mix silently, the same
-observation-as-rule error that has cost this change five findings.
+`design.md` decision 12 carries the full detail. This is an ordinary implementation block now —
+worker, reviewer, gates — and the first in group 3 that needs no probe.
 
-Carve it as a probe the way 3C was: a small instrument, reviewed before the run, then Rendle at the
-keyboard. It is far smaller than 3C's — one hook, one page load, one question.
+### 3.4's known constraints — all measured, none inferred
 
-### Then 3.4's implementation
-
-Binds to decision 12. Known constraints for the brief:
-
-- **The part count cannot be discovered by probing** — `setPartVolume` accepts out-of-range indices
-  silently (64 set without a throw). Another source is needed.
+- **10 parts**, from the roster. **The count cannot be probed** — `setPartVolume` accepts out-of-range
+  indices silently (64 set without a throw).
+- **Volumes are 0–1 floats.** Real values ran **0.488–1.0**; a guessed 1.0 would have flattened eight
+  of ten parts.
 - **`onPartAudioStateChanged` emits duplicates** (3–5 per value) and fires **only for the changed
   part**. Dedupe.
-- **Args 2 and 3 are unidentified** (`0` throughout). Do not model them.
-- **Volume is a 0–1 float.**
-- `synth-mute.ts` currently implements the refuted `setGeneralVolume` mechanism and will be replaced.
-  3.5's `mute-callback-unavailable` failure kind is wired to `onGeneralAudioStateChanged` and will need
-  revisiting alongside it.
+- **Its args 2 and 3 are unidentified** (`0` throughout). Do not model them.
+- **`onScoreLoaded`'s roster is a JSON *string*** — parse defensively; it is UG's format, not ours, and
+  it is large.
+- `synth-mute.ts` implements the **refuted** `setGeneralVolume` mechanism and will be replaced. 3.5's
+  `mute-callback-unavailable` kind is wired to `onGeneralAudioStateChanged` and needs revisiting with
+  it — `onScoreLoaded` and `onPartAudioStateChanged` are the callbacks 3.4 now depends on.
+- **`onScoreLoaded` fires once per load.** A tab that loaded before TabSpot attached has already
+  emitted it — 3.4 must decide what it does on a late attach, and must not pretend it has a baseline
+  it never saw.
 
-### What the live run settled — do not re-open
+### The live runs settled these — do not re-open
 
-- **Q1** — `setPartVolume(part, 0)` silences the MIDI default. **By ear.**
-- **Q2** — the clock survives it: 105.845 → 108.596 while muted, both sources advancing.
-- **Q3** — **backing-track mode does not affect position reading.** Pull 12/12 at ~250 ms in both modes,
-  zero decode errors. A gap recorded since group 1, now closed.
-- **Q4** — the `PRO`/`CHORDS` toggle changes **nothing** TabSpot depends on. Same `xtzApi`, same WASM
-  module, hooks intact; only the score view unmounts (3446 → 376 vnodes). **`design.md` decision 11's
-  first bullet is refuted**; TabSpot does nothing on the toggle, by Product Owner ruling. Decision 11's
-  *second* bullet (UG dropping the session) is **still untested** and must not be assumed to fall with it.
-- **`requested === received` on 60 of 60 pulls** across two audio modes — `requestPlaybackSecond()`'s
-  synchronous behaviour is confirmed beyond the single mode group 3 measured it in.
-- **Push is not a clock.** Across five windows: 0, 1, 5, 2, 2 events, cadence 575 ms to 2307 ms.
-  Decision 8's poll is right; anything reading push as a rate sees multi-second gaps.
+- **Q1** `setPartVolume(part, 0)` silences the MIDI default. **By ear.**
+- **Q2** the clock survives it: 105.845 → 108.596 while muted, both sources advancing.
+- **Q3** backing-track mode does not affect position reading — pull 12/12 at ~250 ms in both modes.
+- **Q4** the `PRO`/`CHORDS` toggle changes **nothing** TabSpot depends on — same `xtzApi`, same module,
+  hooks intact; only the view unmounts (3446 → 376 vnodes). **Decision 11's first bullet is refuted**;
+  its second (UG dropping the session) is **still untested**.
+- **`requested === received` on 60 of 60 pulls** across two audio modes.
+- **Push is not a clock** — 0, 1, 5, 2, 2 events across five windows, cadence 575 ms to 2307 ms.
+- **`onPlaybackStatusChanged` emitted `2`** at load. **Decision 9 amended** — the two-state model
+  describes UG's *transport controls*, not every value the callback carries. `2` is unidentified and
+  deliberately unmodelled; `transport.ts` rejects it with a warning and the guard held live.
+
+### Waiting on groups 6 and 7 — already in `design.md`, do not re-derive
+
+`onScoreLoaded`'s JSON also carries `duration`, `startTempoBpm`, `nmeasures`, `key`, `initialTrack`,
+**`marks`** (song sections with times) and **`chords`** with millisecond timings — a tempo and section
+map from UG rather than one TabSpot computes. Relevant to `alignment-calibration` and `key-matching`.
+
+### When 3.4 lands
+
+Delete `spike/` (both instruments and both recipes) and the `entrypoints/load-recorder.content.ts`
+entrypoint with its `wxt.config.ts` exclusion hook — the group-1 spike was deleted the same way at its
+close. `lib/ug-interop/load-recorder.ts` and its tests go with them.
 
 ### Block 3C — seven rounds, and what they cost to learn
 
@@ -13596,41 +13690,6 @@ method for anything that measures.
 recording is visible"* stays **half-satisfied** until **group 6** renders it. That split is per the
 brief and correct — but the spec clause is not met by 3.5 alone, and group 6 must close it.
 
-### ⚠ 3.4 is REFUTED — do not implement it from group 1's finding
-
-`setGeneralVolume` mutes UG only when **`LISTEN BACKING TRACK` is on**. In the **MIDI default** — the
-mode a tab opens in — the synth keeps playing. Group 1's 1.4 conclusion was inferred from a log line,
-never verified against actual silence, and 3B inherited the inference. Full detail in the
-`[architect] LIVE RUN` post above.
-
-`specs/synchronized-playback/spec.md` requires *"UG Pro's synth produces no sound"*, so as built, 3.4
-satisfies the spec only in the mode that is not the default.
-
-**The live surface (99 `xtzApi` members) shows two audio paths:**
-
-- **Synth, per part:** `setPartVolume` (arity 2), `setPartBalance`, `selectSinglePart` (1),
-  `setPlayableParts` (1), `setMidiProgramForPart`
-- **Backing track:** `switchOnBackingTracks`, `setBackingTrackForPart`, `loadBackingTracksByUrls`
-- **Engine:** `_xtzAudioModule` → `audioContext`, `onDrivereResume`, `onDriverSuspended`
-- **`setGeneralVolume`** governs the backing-track path
-
-**Reframing that may simplify it:** the spec does not require muting *the synth specifically* — it
-requires **"the recording is the only audio"**. Silencing UG's engine entirely satisfies that.
-
-**⚠ Hazard: suspending `audioContext` may freeze UG's playback clock**, which 3.3 depends on. The
-engine route could break 3.3 to fix 3.4. **Test it; do not assume it.** Group 1's rejection of the
-AudioContext route predates ADR-0004 and should be re-examined, not inherited — the Spotify SDK builds
-its own audio graph.
-
-**This needs a live session**, like group 1 did. Carve it as an investigation, not as an
-implementation of a known mechanism.
-
-### Known gap — recorded, not assumed away
-
-**Position reading in backing-track mode is untested.** The live run was entirely in the MIDI default.
-The two paths may drive the clock differently, so `onPlaybackPositionChanged`'s cadence or arguments
-could differ. Belongs with 3.4, since both turn on the same two audio paths.
-
 ### Settled by the live run — do not re-open
 
 - **`requestPlaybackSecond()` IS synchronous.** Zero warnings across a full run. The worst latent
@@ -13680,11 +13739,19 @@ Recorded in `design.md` decision 5. This script has **no `chrome.*` access at al
 - **Tab Capture captures the whole tab.** 7.5 and `key-matching` are coupled — and now more tightly,
   since an unmuted MIDI synth would be *pitch-shifted alongside the record*, not merely audible.
 
-### Standing caution — five instances, and a discriminator worth applying
+### Standing caution — SEVEN instances now, and a discriminator worth applying
 
-Five group 1 details have proved narrower than the live page: `ug-p` vs `ug-page`; `host.__k` as an
-array vs a single vnode; `_xtzAudioModule`'s member count; `setGeneralVolume` as a synth mute; and the
-seven driver callbacks. **Every one was an observation implemented as a rule.**
+Seven group 1 details have proved narrower than the live page: `ug-p` vs `ug-page`; `host.__k` as an
+array vs a single vnode; `_xtzAudioModule`'s member count; `setGeneralVolume` as a synth mute; the
+seven driver callbacks; **`PRO`/`CHORDS` removing the player** (it removes only the view); and
+**`onPlaybackStatusChanged` emitting only `0`/`1`** (it emitted `2` at load). **Every one was an
+observation implemented as a rule.**
+
+**The last two share a shape worth naming: a claim measured in one context and generalised to all of
+them.** The transport was enumerated against *user clicks on a loaded page* and written down as what
+the callback can *ever* carry; presence was observed in the *UI* and written down as a fact about the
+*engine*. Ask not only "was this measured?" but **"measured under which conditions, and does the claim
+stay inside them?"**
 
 **The discriminator: identifier claims fail loudly at attach — the cheap kind. Shape and behaviour
 claims fail quietly at runtime.** `ug-p` and `__k` cost one diagnostic paste each. `setGeneralVolume`

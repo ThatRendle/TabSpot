@@ -302,11 +302,22 @@ pause/unload, no accumulation across repeated stop/start cycles) rather than lea
 or the repeated-start requirement (task 7.6) and the polling requirement end up maintained in two
 places that can drift apart.
 
-### 9. UG's transport is two-state — playing or paused, nothing else
+### 9. UG's transport is two-state *for user-driven playback* — plus at least one load-time signal
 
 Block 1B enumerated `onPlaybackStatusChanged` against real clicks on UG's own controls: `n=0` on Play,
-`n=1` on Pause. **Rewind fires neither.** UG has no observable stop state — only playing and paused —
-and rewind does not change which of the two applies.
+`n=1` on Pause. **Rewind fires neither.** UG has no observable stop state reachable from its transport
+controls — only playing and paused — and rewind does not change which of the two applies.
+
+**⚠ Amended by the block 3E live run: `onPlaybackStatusChanged(2)` was observed once, at t=1011.2 ms
+during page load, before any playback.** The original claim — "two values, nothing else" — was measured
+only against user clicks on a loaded page, and generalised past its evidence. `2`'s meaning is
+**unidentified**: "loaded/ready" and "stopped" are both plausible and neither is established, so it is
+**not modelled**. `transport.ts` rejects it explicitly (`"unrecognised transport signal 2; UG measured
+only 0 and 1"`), which is a `logger.warn` and no state change — **the guard held live**, and this is
+what a rejected-rather-than-guessed unknown is supposed to look like.
+
+The two-state model stands for everything TabSpot acts on. What changes is the claim's scope: it
+describes UG's *transport controls*, not every value the callback can carry.
 
 **What rewind does to *position* is narrower than "seek to start", and the design should not claim
 more than what was measured.** `spike/FINDINGS-1B.md` records one click moving the position from
@@ -386,13 +397,32 @@ Established by the block 3C live run, superseding the muting half of Open Questi
 - **There is no getter for part volumes.** `xtzApi`'s 13 own non-function members hold no part state; it
   lives in the WASM heap. This is why the probe's in-page restore was deleted rather than fixed.
 
-**Open, and blocking 3.4's implementation: un-muting.** A part nobody has touched emits nothing, so a
-fresh `attach()` knows no volumes to restore. **Product Owner ruling:** before 3.4 is implemented, test
-whether a `document_start` content script can hook early enough to catch `onPartAudioStateChanged`
-emitting the initial roster — score chunks load asynchronously *after* the page, and
-`onScoreLoadingStarted`/`onScoreLoaded` exist. If it does, restore is exact. **Untested; not to be built
-on until it is.** Restoring to a guessed default (1.0) is explicitly rejected — it would silently
-discard a custom mix, and is the same observation-as-rule error five findings have already cost.
+~~**Open, and blocking 3.4's implementation: un-muting.**~~ **CLOSED by the block 3E live run — but not
+where it was looked for.**
+
+**`onPartAudioStateChanged` never fires during load** (`null` across 110 polls), so the hypothesis this
+was tested on is refuted. **`onScoreLoaded`'s second argument is a JSON string carrying the complete
+part roster** — `num`, `partName`, `volume`, `mute`, `show` for all **10** parts — emitted in-window at
+t=1027.6 ms. Measured volumes ran 0.488 (Drums) to 1.0 (Vocal, Bass Guitar); general volume 0.8.
+
+**3.4's un-mute source is both callbacks together, and neither alone is sufficient:**
+
+- **`onScoreLoaded`'s roster is the baseline** — the only thing that knows a part's volume before
+  anyone touches it. It is a **load-time snapshot** and goes stale.
+- **`onPartAudioStateChanged` supplies changes** — per part, on change only, duplicated 3–5×. It has no
+  starting point of its own.
+
+**The part count is 10, and comes from the roster.** `setPartVolume`'s acceptance of 64 indices without
+a throw is confirmed as silent out-of-range tolerance. `onPlayablePartsChanged` fired
+`"[0,1,2,3,4,5,6,7,8,9]"` — a JSON string, the same pattern.
+
+Restoring to a guessed default (1.0) remains rejected, and is now also unnecessary: the real values
+were 0.488–1.0 and a guess would have silently flattened the mix on eight of ten parts.
+
+**Also carried out of that run, for groups 6 and 7, not for 3.4:** the same JSON holds `duration`,
+`startTempoBpm`, `nmeasures`, `key`, `initialTrack`, **`marks`** (song sections with times) and
+**`chords`** with millisecond timings — a tempo and section map from UG rather than one TabSpot
+computes.
 
 ## Risks / Trade-offs
 
