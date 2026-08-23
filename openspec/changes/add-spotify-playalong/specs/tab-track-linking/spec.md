@@ -45,8 +45,20 @@ still paired, with no need to choose the track again.
 TabSpot SHALL activate per page. A tab with no linked track SHALL be dormant, and Ultimate Guitar
 Pro SHALL behave exactly as it does without TabSpot present — including its own synth playback.
 
+Dormancy is defined by UG's **observable behaviour**, not by TabSpot's inactivity. TabSpot MAY observe
+page state that is broadcast once and cannot be recovered later, where doing so is necessary for a
+subsequent action to be correct. Such observation SHALL be read-only: it SHALL NOT call any UG method,
+alter any UG state, or change what UG does or renders.
+
 #### Scenario: Dormant on an unlinked tab
 
 - **WHEN** the user plays a UG Pro tab that has no linked track
 - **THEN** UG Pro plays its synth as normal
 - **AND** TabSpot changes nothing about the page's behaviour
+
+#### Scenario: Capturing state that is broadcast only once
+
+- **WHEN** a UG Pro page loads and announces its per-part volumes, whether or not a track is linked
+- **THEN** TabSpot records those volumes so that muting can later be reversed exactly
+- **AND** it calls nothing on UG and alters nothing about the page
+- **AND** if the tab is never linked, the recorded volumes are never acted on

@@ -424,6 +424,33 @@ were 0.488–1.0 and a guess would have silently flattened the mix on eight of t
 **`chords`** with millisecond timings — a tempo and section map from UG rather than one TabSpot
 computes.
 
+### 13. The roster is captured at page load, on every UG page — dormancy is about UG's behaviour
+
+`onScoreLoaded` fires **once, during page load**, and TabSpot attaches later. On a tab that was already
+open the roster has been broadcast and missed — which is the *common* case, not an edge one. Without a
+baseline, un-muting cannot restore what it did not see.
+
+**Product Owner ruling: capture the roster at load, on every UG page, linked or not.** A read-only
+listener records the per-part volumes into memory; nothing acts on them until the tab is linked and the
+user starts playback.
+
+**This required amending `tab-track-linking`, and the amendment is deliberate.** That spec said an
+unlinked tab is "untouched" and TabSpot "changes nothing about the page's behaviour". Capturing at load
+is compatible with the letter of that — a wrapped callback that reads and forwards changes no
+behaviour — but the spec now says so explicitly rather than leaving it to interpretation, with the
+constraint attached: **read-only, no UG method called, no UG state altered, and never acted on if the
+tab is never linked.**
+
+**Dormancy is defined by UG's observable behaviour, not by TabSpot's inactivity.** The alternative —
+requiring a page reload before muting works on an already-open tab — was rejected: it makes the common
+case the broken one, to protect a property the capture does not actually violate.
+
+**Consequence for the implementation:** the roster listener must be installed early enough to precede
+`onScoreLoaded`, which is a different lifecycle from `attach()`. Block 3E's `document_start` entrypoint
+proved this is reachable; 3.4 must decide whether it reuses that lifecycle or installs earlier from the
+existing content script, and must **still handle the case where it saw no roster** — a page TabSpot was
+installed onto mid-load can miss it, and 3.4 must report that rather than mute blind.
+
 ## Risks / Trade-offs
 
 - **UG Pro's player is proprietary, undocumented, and has no public prior art.** → Spiked before
