@@ -48,7 +48,9 @@ export type {
   PartRosterTracker,
 } from './part-roster.ts';
 export {
+  convertRoster,
   createPartRosterTracker,
+  guardPartRosterBridge,
   isPartRosterBridge,
   isSmallNonNegativeInteger,
   isUnitVolume,
@@ -59,8 +61,11 @@ export type {
   StartPartRosterCaptureOptions,
 } from './part-roster-capture.ts';
 export {
+  PART_ROSTER_CAPTURE_FAST_POLL_COUNT,
+  PART_ROSTER_CAPTURE_MAX_ELAPSED_MS,
   PART_ROSTER_CAPTURE_MAX_POLLS,
   PART_ROSTER_CAPTURE_POLL_INTERVAL_MS,
+  PART_ROSTER_CAPTURE_SLOW_POLL_INTERVAL_MS,
   startPartRosterCapture,
 } from './part-roster-capture.ts';
 export type { PositionDiscontinuity, RewindWatcher } from './poll.ts';

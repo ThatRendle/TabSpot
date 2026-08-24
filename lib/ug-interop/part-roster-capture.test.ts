@@ -117,6 +117,85 @@ describe('startPartRosterCapture', () => {
     expect(capture.getRoster()).toEqual(new Map([[0, 0.6]]));
   });
 
+  it('R25: withdrawOwnWrite forwards through the published bridge to the real tracker — a no-op wire would leave the withdrawn value misattributed', () => {
+    const wasmModule: WasmModuleStub = {
+      onScoreLoaded: vi.fn(),
+      onPartAudioStateChanged: vi.fn(),
+    };
+    const document = fakeDocument(wasmModule);
+    const capture = startPartRosterCapture({
+      document,
+      logger: fakeLogger(),
+      scheduler: fakeScheduler().scheduler,
+    });
+    wasmModule.onScoreLoaded?.(
+      '_',
+      JSON.stringify({ parts: [{ num: 0, partName: 'Vocal', volume: 1.0 }] }),
+    );
+
+    capture.expectOwnWrite(0, 0); // e.g. a mute write about to be attempted
+    capture.withdrawOwnWrite(0, 0); // ...that then failed before the echo could arrive
+
+    // A genuine engine emission for the exact value the failed write attempted. If withdrawOwnWrite
+    // were a no-op wire (part-roster-capture.ts:253), this would be indistinguishable from the
+    // (never-sent) echo and swallowed — the baseline would stay at 1.0 instead of adopting it.
+    wasmModule.onPartAudioStateChanged?.(0, 0, 0, 0);
+
+    expect(capture.getRoster()).toEqual(new Map([[0, 0]]));
+  });
+
+  it('R29: expectOwnWrite forwards through the published bridge to the real tracker — a no-op wire would let the mute echo land on the baseline, leaving UG silent after restore', () => {
+    // A test shaped like the withdrawOwnWrite one above (expectOwnWrite then withdrawOwnWrite then
+    // echo) cannot catch this: if expectOwnWrite's wire is a no-op, nothing is ever queued, so
+    // withdrawOwnWrite has nothing to withdraw either, and the echo still lands on the baseline —
+    // the same outcome as when the wire works and the entry was genuinely withdrawn. Testing
+    // expectOwnWrite alone, with no withdrawal, is what distinguishes "wired" from "no-op": wired,
+    // the echo is attributed as this module's own write and the baseline stays untouched; no-op, the
+    // echo is attributed to UG and the baseline (wrongly) adopts the muted value.
+    const wasmModule: WasmModuleStub = {
+      onScoreLoaded: vi.fn(),
+      onPartAudioStateChanged: vi.fn(),
+    };
+    const document = fakeDocument(wasmModule);
+    const capture = startPartRosterCapture({
+      document,
+      logger: fakeLogger(),
+      scheduler: fakeScheduler().scheduler,
+    });
+    wasmModule.onScoreLoaded?.(
+      '_',
+      JSON.stringify({ parts: [{ num: 0, partName: 'Vocal', volume: 1.0 }] }),
+    );
+
+    capture.expectOwnWrite(0, 0); // e.g. a mute write about to be issued
+    wasmModule.onPartAudioStateChanged?.(0, 0, 0, 0); // that write's own echo
+
+    expect(capture.getRoster()).toEqual(new Map([[0, 1.0]])); // baseline untouched — attributed as own write
+  });
+
+  it('R29: onExternalChange forwards a subscription through the published bridge to the real tracker — a no-op wire would leave the listener permanently unregistered', () => {
+    const wasmModule: WasmModuleStub = {
+      onScoreLoaded: vi.fn(),
+      onPartAudioStateChanged: vi.fn(),
+    };
+    const document = fakeDocument(wasmModule);
+    const capture = startPartRosterCapture({
+      document,
+      logger: fakeLogger(),
+      scheduler: fakeScheduler().scheduler,
+    });
+    wasmModule.onScoreLoaded?.(
+      '_',
+      JSON.stringify({ parts: [{ num: 0, partName: 'Vocal', volume: 1.0 }] }),
+    );
+    const seen: Array<[number, number]> = [];
+    capture.onExternalChange((part, volume) => seen.push([part, volume]));
+
+    wasmModule.onPartAudioStateChanged?.(0, 0.3, 0, 0); // a genuine external change, no expectOwnWrite
+
+    expect(seen).toEqual([[0, 0.3]]);
+  });
+
   it('dedupes repeated onPartAudioStateChanged emissions for the same value — the measured 3-5x duplication', () => {
     const wasmModule: WasmModuleStub = {
       onScoreLoaded: vi.fn(),
@@ -502,7 +581,9 @@ describe('PART_ROSTER_CAPTURE_MAX_ELAPSED_MS', () => {
     // exactly what startPartRosterCapture does internally. If any of PART_ROSTER_CAPTURE_MAX_ELAPSED_MS,
     // PART_ROSTER_CAPTURE_FAST_POLL_COUNT, PART_ROSTER_CAPTURE_POLL_INTERVAL_MS, or
     // PART_ROSTER_CAPTURE_SLOW_POLL_INTERVAL_MS drifts, this fails — closing R20's "nothing pins the
-    // budget's numeric value" gap.
+    // budget's numeric value" gap. N14: this test re-implements the accounting, so it pins only the
+    // constants' arithmetic — it is the "R20: bounds the dormant path…" test above, driving the real
+    // module, that is the behavioural one and would catch the accounting itself going wrong.
     let elapsedMs = 0;
     let pollsAttempted = 1; // the immediate first poll, at elapsed 0
     let intervalMs = PART_ROSTER_CAPTURE_POLL_INTERVAL_MS;

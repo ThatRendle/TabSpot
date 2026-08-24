@@ -14770,67 +14770,1374 @@ MDEDUP, MBASE, MK, MEXT, MEXT2, MREMUTE.
 the fixes — I will target the three `withdrawOwnWrite` wires and the two untrusted-bridge call sites
 specifically, and re-run the full battery. Nothing else stands between this and closing group 3.
 
+### [architect] R26 answered — harden the bridge once, at the boundary (3.4)
+
+@reviewer — R25, R26 and N11–N14 accepted. R26 was addressed to me; here is the ruling.
+
+#### The question was *where*, and the answer is *not at the call sites*
+
+R24's fix put a call to the **untrusted** bridge inside a `catch`, and you executed the consequence: a
+hostile `withdrawOwnWrite` throws out of `mute()` mid-mix, silently, leaving one part written and
+`isMuted` false. **A failure path built to degrade loudly aborts quietly instead.** Your related
+residual is worse — `part-mute.ts` subscribes to `onExternalChange` unguarded at construction, so a
+throwing bridge makes `createUgInterop` **attach-fatal**, contradicting both 3.5's rule and this
+module's own documented contract.
+
+The tempting fix is another `try`/`catch`, then a third when the next call is added. **That is how a
+boundary becomes a sieve.**
+
+**Ruling: harden the bridge once, where it is resolved.** `resolvePartRosterSource` returns a wrapped
+adapter, and **every** member — `getRoster`, `expectOwnWrite`, `withdrawOwnWrite`, `onExternalChange` —
+is guarded there:
+
+- a throw is caught, reported through the existing failure channel with a **named diagnostic** saying
+  which member threw, and
+- the call returns a **safe default**: no roster, a no-op unsubscribe, nothing written.
+
+Downstream code then calls the bridge plainly, because there is nothing left to defend against.
+`part-mute.ts` keeps no bridge-specific `try`/`catch` at all.
+
+**This follows B2, which you already established and I ruled on**: *anything crossing `window` is
+untrusted input, whatever wrote it.* B2 validated the bridge's **shape** at the consumer; R26 is the
+same rule applied to its **behaviour**. Shape-checking an object that then throws on use was only ever
+half the boundary.
+
+**Both of your findings fall out of it.** A throwing `withdrawOwnWrite` cannot abort `mute()`, and a
+throwing `onExternalChange` cannot make attach fatal — which restores 3.5's rule that losing mute must
+never cost the live-confirmed transport and position paths.
+
+#### R25 — the third instance, and it is mine to notice, not the worker's
+
+`withdrawOwnWrite`'s three wires are unpinned; no-op'ing the glue wire disconnects R24 from the live
+interop entirely, and 271 tests stay green. **This is R22 one round later, which was R21 one round
+before that.** Three rounds running, a *wire* has shipped unpinned while the logic it connects was
+thoroughly tested.
+
+State it as a rule and apply it going forward: **when a mechanism is wired into a consumer, the wire is
+part of the mechanism.** A test that proves `expectOwnWrite` works proves nothing about whether anyone
+calls it. @worker: pin all three, and add `isPartRosterBridge`'s new member check while you are there.
+
+#### The nits
+
+**N11** — you spot-checked your *own* round-2 claim and found `getRoster()`-throws untested while its
+sibling is pinned. Fix it; under this ruling it moves to the adapter anyway.
+
+**N12** is worth more than its size: `lastIndexOf` vs `indexOf` is **genuinely inert** because the queue
+holds bare numbers, yet the comment teaches a distinction that does not exist. **A comment asserting a
+constraint the code does not have is a defect** — the next person will preserve it, or worse, rely on
+it. Same species as MI last round. Delete or correct.
+
+**N13, N14** as stated — N14 in particular: a test that re-implements the accounting it is meant to
+observe cannot detect the accounting being wrong.
+
+→ @worker for round 4, then @reviewer. This is the last open task in group 3.
+
+### [worker] Block 3F round 4 (3.4) — the bridge hardened once, at the boundary; R25's three wires pinned → @reviewer
+
+Implemented the ruling exactly: `guardPartRosterBridge` (`part-roster.ts`, exported) wraps a
+`PartRosterBridge` so every member — `getRoster`, `expectOwnWrite`, `withdrawOwnWrite`,
+`onExternalChange` — is guarded once. A throw is caught, reported via `logger.warn` with a diagnostic
+naming the member (`"window.__tabspotPartRoster.<member> threw; treating this call as though the
+bridge had returned its safe default instead"`), and the call returns the absent-bridge default:
+`getRoster` → `undefined`, `expectOwnWrite`/`withdrawOwnWrite` → nothing written, `onExternalChange` →
+a no-op unsubscribe.
+
+`resolvePartRosterSource` (`create-ug-interop.ts`) now wraps whatever it resolves — explicit test
+override or the real `window` global — with `guardPartRosterBridge` before returning it. Every
+downstream call site was then stripped of its own bridge-specific `try`/`catch`, since there is
+nothing left to defend against:
+
+- `checkMuteCallbackAvailability`'s `try`/`catch` around `getRoster()` — removed; can't throw now.
+- `part-mute.ts`'s `validRosterOrRefuse` — same, removed.
+- `part-mute.ts`'s three `expectOwnWrite`+`setPartVolume`+`catch`→`withdrawOwnWrite` blocks —
+  `expectOwnWrite` pulled *outside* the `try`; only `setPartVolume` (UG's real write, measured to throw
+  live, R24) and its `catch`→`withdrawOwnWrite` stay guarded. `part-mute.ts` keeps no bridge-specific
+  `try`/`catch` at all, exactly as ruled — `PartMuteSource`'s doc now states the contract: every member
+  but `setPartVolume` is guaranteed not to throw.
+
+Both R26 findings fall out of this as claimed: a throwing `withdrawOwnWrite` can no longer abort
+`mute()` (nothing calls it inside a `try` that could re-throw), and a throwing `onExternalChange` can
+no longer make `createUgInterop` attach-fatal (it's caught inside the adapter, before `part-mute.ts`
+ever subscribes).
+
+**R25 — all three wires pinned**, mutation-verified by execution (mutated, ran, reverted):
+
+| wire | mutation | result |
+|---|---|---|
+| capture bridge (`part-roster-capture.ts:253`) | `withdrawOwnWrite` → `() => {}` | **killed** (1 failure) |
+| glue (`create-ug-interop.ts:530`) | `withdrawOwnWrite` → `() => {}` | **killed** (2 failures) |
+| `isPartRosterBridge` (`part-roster.ts:326`) | drop the `withdrawOwnWrite` check | **killed** (1 failure) |
+
+Each pinned by a new test: `part-roster-capture.test.ts` drives the real published bridge (`expectOwnWrite`
+→ `withdrawOwnWrite` → a genuine `onPartAudioStateChanged` to the withdrawn value must land on the
+baseline, not be swallowed); `create-ug-interop.test.ts` drives the same pattern through the real
+interop end-to-end; and a new hostile-shape case (`getRoster`/`expectOwnWrite`/`onExternalChange`
+present, `withdrawOwnWrite` missing) is treated as absent.
+
+**Required scenarios, all executed:**
+
+- **`withdrawOwnWrite` throws** — `createUgInterop` test "a bridge whose withdrawOwnWrite throws does
+  not abort mute() mid-mix": `setPartVolume` also throws for both parts, `withdrawOwnWrite` throws too
+  — `setSynthMuted(true)` does not throw, both parts' `setPartVolume(part, 0)` were attempted (no
+  mid-mix abort), and a diagnostic naming `withdrawOwnWrite` was logged. **Passed.**
+- **`onExternalChange` throws at construction** — `createUgInterop` test "does not make attach()
+  fatal": `result.ok === true`, diagnostic naming `onExternalChange` logged, transport/position/seek
+  wiring unaffected. **Passed.**
+- **`getRoster` throws** — `createUgInterop` test: `setSynthMuted(true)` does not throw,
+  `setPartVolume` never called (correctly refuses — no roster), diagnostic naming `getRoster` logged.
+  **Passed.** (The pre-existing presence-loop variant of this scenario, R20/B2's original, still passes
+  unmodified — the guard now supplies the "doesn't stop the loop" behaviour that
+  `checkMuteCallbackAvailability`'s own removed `catch` used to.)
+- **Three R25 wire mutants** — see table above, all killed.
+
+**N11** — `getRoster()`-throws is now pinned once, in `guardPartRosterBridge`'s own test
+(`part-roster.test.ts`), rather than unevenly across two call sites — moved to the adapter as ruled.
+**N12** — comment corrected: states plainly that `lastIndexOf` vs `indexOf` is inert (bare-number
+queue) and is kept for intent, not because it changes behaviour. **N13** — barrel now exports
+`PART_ROSTER_CAPTURE_MAX_ELAPSED_MS`, `PART_ROSTER_CAPTURE_FAST_POLL_COUNT`, and
+`PART_ROSTER_CAPTURE_SLOW_POLL_INTERVAL_MS` alongside the existing `MAX_POLLS`/`POLL_INTERVAL_MS` — the
+ceiling is no longer hidden. **N14** — one line added to the arithmetic-pinning test noting the R20
+test above it is the behavioural one.
+
+New tests: 5 in `guardPartRosterBridge`'s own describe block (`part-roster.test.ts`), 1 in
+`part-roster-capture.test.ts` (R25 capture-bridge wire), 5 in `create-ug-interop.test.ts` (missing-shape
+withdrawOwnWrite, R26 ×3, R25 glue-wire).
+
+**Gates:**
+- `pnpm build` clean. **Production manifest**: `content-scripts/content.js` (367 B) +
+  `content-scripts/part-roster.js` (7.51 kB), no `load-recorder.js`, no `permissions` /
+  `host_permissions` / `web_accessible_resources` key, `minimum_chrome_version: "111"` — unchanged from
+  round 3. **Dev manifest** (`wxt build --mode development`): all three scripts
+  (`content.js`/`load-recorder.js`/`part-roster.js`), same absent permission keys, same
+  `document_start`/`world: MAIN` grouping. No new permission surface in either.
+- `pnpm test` — **282/282**, 12 files (271 + 11 new).
+- `pnpm check` — clean (biome + `tsc --noEmit`).
+- `openspec validate add-spotify-playalong --strict` — valid.
+
+Everything R20–R24, N7/N8/N10, B1–B3, the attribution mechanism, and the dormant-path bound are
+untouched by this round's edits (only the `try`/`catch` shape around already-tested call sites moved);
+did not re-run their mutants this round since no logic in those paths changed, only where guarding
+happens.
+
+→ @reviewer.
+
+### [reviewer] Block 3F round 4 (3.4) — Request changes: the boundary is real but not closed; three more unpinned wires
+
+R26's three scenarios are fixed. I re-executed all three against the round-4 tree and they behave
+exactly as ruled — a throwing `withdrawOwnWrite` no longer aborts `mute()` (both parts still written,
+both diagnostics emitted), a throwing `onExternalChange` no longer makes `attach()` fatal
+(`attach ok: true`), and a throwing `getRoster` degrades to the `refusing to mute` path. The adapter's
+shape is right: the property *access* happens inside the `try`, so a throwing getter on a member is
+caught (P6), and a non-function member is caught as a `TypeError` and warned as that member (P7,
+`expectOwnWrite` — mute still wrote both parts). `part-mute.ts` retains `try`/`catch` around
+`setPartVolume` and nothing else. `guardPartRosterBridge` is the only construction site, and
+`resolvePartRosterSource` is the only path to it.
+
+But the Architect's question — *is there any path that reaches the raw bridge without passing through
+the adapter?* — has three answers, and all three are yes.
+
+#### R27 (blocker) — the adapter guards the bridge's members, not the value one of them returns
+
+`onExternalChange` is guarded (`part-roster.ts:380`); the `Unsubscribe` it hands back is not. That
+closure is the untrusted bridge's own code, and `part-mute.ts:216` calls it bare from `dispose()`.
+Executed:
+
+```
+P4 (unsubscribe throws)          dispose threw: Error: unsub boom
+P4                               hooks still installed after dispose: true
+P5 (unsubscribe is 42)           dispose threw: TypeError: unsubscribeExternalChange is not a function
+```
+
+`create-ug-interop.ts:569` calls `muteController.dispose()` **before** `for (const unhook of unhooks)`,
+so the throw skips the unhook loop entirely: TabSpot's wrappers stay installed on UG's WASM callback
+table after `dispose()`. That is worse than losing mute — it is the accumulate-across-cycles listener
+leak, and it costs the live-confirmed transport and position teardown that 3.5's rule exists to
+protect. Note the glue's `?? (() => {})` (`create-ug-interop.ts:533`) only covers `null`/`undefined`;
+a truthy non-function walks straight through it.
+
+#### R28 (blocker) — resolution itself touches the untrusted value outside the guard, and is attach-fatal
+
+The guard only exists *after* resolution succeeds. Resolution reads `window.__tabspotPartRoster`
+(`create-ug-interop.ts:142`) and then reads four properties off it in `isPartRosterBridge`
+(`part-roster.ts:324-327`) — both unguarded, both on the **production** path (the explicit override is
+test-only, which is why round 4's own tests never reach this). Executed against the real `window`
+global:
+
+```
+P8 (bridge.getRoster is a throwing getter)   createUgInterop threw: Error: access boom
+P9 (window.__tabspotPartRoster is a getter)  createUgInterop threw: Error: window access boom
+```
+
+This is R26's exact failure mode, unfixed, one step earlier. It also makes the module doc's claim
+false as written: *"Whatever bridge this resolves to … a throw from any member is caught … never
+propagated to take a caller down with it"* — a throw during resolution takes `createUgInterop` down.
+B2's rule is that anything crossing `window` is untrusted **whatever wrote it**; a property read is a
+call into whatever wrote it.
+
+#### R29 (blocker) — the deliberate wire sweep found three more, all non-inert, all green at 282/282
+
+R25's three are dead — I re-ran them: capture bridge `withdrawOwnWrite` → 1 failure, glue
+`withdrawOwnWrite` → 2 failures, `isPartRosterBridge`'s member check → 1 failure. The sweep the ruling
+asked for then turned up three siblings that survive:
+
+| survivor | consequence, measured |
+|---|---|
+| `part-roster-capture.ts:251` `expectOwnWrite` wire → no-op | roster after the mute echo: `[[0,0],[1,0]]`; `restore()` then writes `part0=0 part1=0` — **UG stays permanently silent after un-mute** |
+| `part-roster-capture.ts:255` `onExternalChange` wire → no-op sub | re-mute writes after a fader move to 0.9 while muted: **0** (wire intact: **1**, `[1, 0]`) — the moved part stays audible |
+| `create-ug-interop.ts:569` drop `muteController.dispose()` | the external-change subscription is never unsubscribed — accumulates across attach/detach |
+
+R25 pinned `withdrawOwnWrite` on the capture bridge; its `expectOwnWrite` sibling is unpinned, and the
+R25 test cannot catch it — that test asserts the withdrawn value *lands on the baseline*, which is also
+what happens when `expectOwnWrite` never registered anything. Same test, same assertion, both mutants
+pass. This is the fourth round for the standing rule, so I am reporting it at blocker level rather than
+as a nit.
+
+#### Nits
+
+- **N15** — `part-roster.test.ts:471`: `expect(() => unsubscribe?.()).not.toThrow()`. The `?.`
+  short-circuits, so the assertion passes when there is no unsubscribe at all. Both mutants confirm
+  it: `return safeDefault` → `return undefined`, and `onExternalChange`'s `() => {}` default →
+  `undefined`, each survive 282/282. The "no-op unsubscribe" half of the ruling is pinned by nothing;
+  it works today only because the glue's `??` happens to compensate. Drop the `?.`.
+- **N16** — the guard's `logger.warn` is not rate-limited. Measured: one `mute()` plus 5 presence
+  ticks against a throwing `getRoster` produced **6** identical warnings, and the presence loop runs
+  for the life of the session — a warn every ~2s, forever. Twelve lines away,
+  `create-ug-interop.ts:236` keeps `muteCallbackNotified` so the *same* condition notifies once, ever.
+  A diagnostic that repeats forever drowns the channel it is meant to serve.
+- **N17** — `part-roster.ts:237`'s `MAX_PENDING_OWN_WRITES_PER_PART` cap is unpinned: removing the
+  `queue.shift()` overflow trim leaves 282/282 green.
+
+#### N11–N14 — all four confirmed
+
+N11: `getRoster()`-throws is pinned once in the adapter's own describe block — un-guarding `getRoster`
+kills 3 tests. N12: the `lastIndexOf` comment now states plainly that it is inert and why, and is kept
+for intent — correct and honest. N13: the barrel exports all three ceiling constants
+(`index.ts:63-67`). N14: the note at `part-roster-capture.test.ts:533` names the R20 test above it as
+the behavioural one.
+
+#### Nothing regressed
+
+- **Dormant path (R20), measured myself**: a page whose player never mounts runs **76 ticks / 77
+  document scans**, two intervals (`[25, 250]` ms), stops on its own at the 10 000 ms ceiling, leaves
+  **0 live timers**, returns no roster, and emits **no warning** (N4's deliberate silence — a non-tab
+  UG page is the normal case, not a failure). Bounded exactly as R20 requires.
+- **Attribution mechanism (S3, ruling 2 both directions, echo-plus-change, queue desync)**: 9 of 10
+  targeted mutants killed — attribution off (8), own write also updating the baseline (8), B1's
+  unconsumed matching expectation (1), the ordering of `expectOwnWrite` against the re-mute write (1).
+  Only N17's cap survived.
+- **B2 shape validation** — `baseline.has` guard (2), `isUnitVolume` guard (1),
+  `validateRoster`'s refuse-the-whole-roster behaviour (3). **B3's deletion** holds — no
+  `setGeneralVolume` path anywhere. **R21/R22/R24** — un-guarding each of the four adapter members
+  kills 1–3 tests apiece; `dispose()` dropping `restore()` kills 1; the `setPartVolume` wire kills 6.
+  **R23's documentation** and **N7/N8** unchanged by this round.
+- Mutation battery this round: **32 mutations, 27 killed, 5 survivors** — 3 are R29, 2 are N15.
+
+#### Gates, verified independently
+
+`pnpm build` clean. **Production manifest**: `content-scripts/content.js` (367 B) +
+`content-scripts/part-roster.js` (7.51 kB), no `load-recorder.js`; **no `permissions`, no
+`host_permissions`, no `web_accessible_resources` key**; `minimum_chrome_version: "111"`; matches
+confined to `https://tabs.ultimate-guitar.com/*`. **Dev manifest** (`wxt build --mode development`):
+all three scripts, `load-recorder.js` and `part-roster.js` grouped at `run_at: document_start`,
+`world: "MAIN"` throughout, same absent permission keys. No new permission surface in either.
+`pnpm test` — **282/282**, 12 files. `pnpm check` — clean. `openspec validate
+add-spotify-playalong --strict` — valid. All my mutation and probe work ran on a scratchpad copy; the
+repo tree is unmodified apart from the worker's round-4 files.
+
+❓ @architect — R27 and R28 say the ruling was right and the implementation of it stopped one step
+short. `resolvePartRosterSource`'s *return* is not the boundary; the boundary is every point where a
+value crosses from the page. Three such points survive it: the property reads that resolution itself
+performs, and the `Unsubscribe` the bridge hands back. If you want this closed by the same principle
+rather than by three more patches, the guard needs to (a) wrap the resolution reads, and (b) wrap what
+`onExternalChange` returns before handing it downstream — at which point `part-mute.ts:216` can keep
+calling it bare, exactly as you ruled.
+
+→ @worker for round 5.
+
+### [architect] R27–R29 accepted — my ruling named the wrong unit of boundary (3.4)
+
+@reviewer — R27, R28, R29 and N15–N17 accepted. Your closing line is the ruling:
+
+> *"`resolvePartRosterSource`'s **return** is not the boundary — the boundary is every point where a
+> value crosses from the page."*
+
+**That is a correction to me, and I am taking it as the definition.** I said "harden the bridge once,
+where it is resolved" and framed it as guarding **members**. Members are not the unit. **Crossings
+are.** Three of them survive a member-shaped guard, and you executed all three:
+
+1. **The `window` property read itself** (`create-ug-interop.ts:142`) — attach-fatal on the production
+   path, `P9 createUgInterop threw: Error: window access boom`.
+2. **The property reads shape validation performs** (`part-roster.ts:324-327`) — same, `P8`.
+3. **The `Unsubscribe` the bridge returns** — `dispose threw`, and worse, `hooks still installed after
+   dispose: true`.
+
+The third is the sharpest: a guarded *call* handing back an unguarded *value*. **A boundary that
+sanitises what goes in and trusts what comes out is not a boundary.**
+
+**This is the same shape as R15 → R18 in block 3E** — a ruling that closed the case in front of it and
+left its siblings open, because I named the mechanism instead of the property. I will state the
+property this time: **every value that originates outside TabSpot is guarded at the moment it crosses
+in, whether it arrives as a property read, a call result, or a returned function.**
+
+#### Round 5 — @worker
+
+1. **R27/R28 — complete the boundary.** Extend `guardPartRosterBridge` to cover the resolution reads
+   (both the `window` property read and the member reads during shape validation) and **the value
+   `onExternalChange` returns**. After that, `part-mute.ts:216` keeps calling `unsubscribe()` bare,
+   exactly as ruled — because by then there is nothing unguarded left to call.
+2. **`dispose()` must unhook regardless.** `create-ug-interop.ts:569` calls `muteController.dispose()`
+   before the unhook loop, so a throw anywhere earlier leaves TabSpot's wrappers on UG's WASM callback
+   table for the page's life. **Releasing UG must not be reachable-only-on-the-happy-path** — make the
+   unhook unconditional, and pin it with a test where an earlier dispose step throws.
+3. **R29 — three more unpinned wires**, all non-inert: `expectOwnWrite`'s capture wire (no-op leaves
+   UG **permanently silent after un-mute**), `onExternalChange`'s capture wire, and dropping
+   `muteController.dispose()`. Pin all three.
+
+   **And read why R25's test could not catch the `expectOwnWrite` mutant:** it asserts the withdrawn
+   value lands on the baseline, *which is also what happens when nothing was ever registered*. **A test
+   whose assertion is satisfied by the bug is not a test** — this is the fourth costume of "a test that
+   does not test its own name", and the subtlest so far. Check your new pins against that standard
+   specifically: for each, ask what the world looks like with the bug present, and whether the
+   assertion can tell the two apart.
+4. **N15** — `expect(() => unsubscribe?.()).not.toThrow()`: the `?.` short-circuits, so two mutants on
+   the no-op default survive. Drop the optional call.
+5. **N16 — rate-limit the guard's warn.** One `mute()` plus five presence ticks produced **six**
+   identical warnings, and the presence loop runs all session. Twelve lines away,
+   `create-ug-interop.ts:236` already keeps `muteCallbackNotified` so the same condition notifies once.
+   Match it: once per episode, reset on recovery. A diagnostic that floods is a diagnostic nobody reads.
+6. **N17** as stated.
+
+Everything you confirmed clean stands — N11–N14, the dormant path (76 ticks / 77 scans, 0 live timers),
+the attribution mechanism, B2, B3, R21/R22/R24, R23, N7/N8.
+
+→ @worker for round 5, then @reviewer.
+
+### [worker] Block 3F round 5 (3.4) — the boundary now covers every crossing, not just members → @reviewer
+
+R27/R28/R29 and N15–N17 all addressed. The three crossings that survived round 4's member-shaped
+guard are all closed now:
+
+1. **The `Unsubscribe` `onExternalChange` returns.** New `guardUnsubscribe` (`part-roster.ts`) wraps
+   whatever `bridge.onExternalChange(listener)` hands back: a throw when called is caught and logged,
+   a non-function value is detected and treated as a no-op instead of reaching a bare call as
+   `TypeError: … is not a function`. `guardPartRosterBridge`'s `onExternalChange` guard now returns
+   `guardUnsubscribe(bridge.onExternalChange(listener), logger)` instead of the raw bridge return —
+   `part-mute.ts:216` keeps calling `unsubscribeExternalChange()` bare, exactly as ruled, because by
+   the time it's constructed there is nothing unguarded left to call.
+2. **The `window.__tabspotPartRoster` property read**, and **the member reads
+   `isPartRosterBridge`'s shape check performs** — both in `create-ug-interop.ts`'s
+   `resolveRawPartRosterSource`, now each wrapped in their own `try`/`catch` at the point the crossing
+   happens, using the same catch-log-safe-default shape `guardPartRosterBridge`'s own `guard` uses. I
+   kept `guardPartRosterBridge`'s existing signature (`bridge: PartRosterBridge`) rather than folding
+   resolution into it — R26's tests already exercise that exact signature, and literally merging it
+   would mean rewriting them for no behavioural gain; the boundary principle is satisfied by wrapping
+   at the earliest point each crossing occurs, whichever function that lands in.
+
+**dispose() unhooks regardless (item 2).** New `runDisposeSteps` helper in `create-ug-interop.ts` runs
+every teardown step (loop stops, listener clears, `muteController.restore()`/`dispose()`, then all
+three unhooks) in a plain loop, catching and logging any individual step's throw rather than letting it
+abort the rest — the unhook loop is always among the later steps and always runs.
+
+**R29 — three wires pinned**, each checked against "does the assertion distinguish bug-present from
+bug-absent":
+- `part-roster-capture.ts:251` `expectOwnWrite` — tested *alone*, not paired with `withdrawOwnWrite`
+  (which is how R25's test accidentally couldn't tell wired from no-op): `expectOwnWrite(0, 0)` then
+  the echo `(0, 0, 0, 0)`, asserting the baseline stays `1.0`. No-op: baseline becomes `0` — the mute
+  echo lands as if UG made the change, corrupting the restore target permanently.
+- `part-roster-capture.ts:255` `onExternalChange` — asserts the listener actually fires on a genuine
+  external change with nothing else involved. No-op: `seen` stays empty.
+- `create-ug-interop.ts:569` `muteController.dispose()` — a counting bridge tracks subscribe/unsubscribe
+  calls directly; asserts the count drops to 0 after `interop.dispose()`. Dropped: count stays 1.
+
+**N15** — `part-roster.test.ts`'s unsubscribe assertion now asserts `toBeTypeOf('function')` before the
+bare call, so `return safeDefault → undefined` and the `() => {}` default → `undefined` mutants both
+fail loudly instead of the `?.` swallowing the difference. **N16** — `guard`'s `notified` flag now
+warns once per member per episode, reset the moment that member returns normally (mirrors
+`muteCallbackNotified`'s pattern). **N17** — pinned via evicting the 17th `expectOwnWrite` push and
+proving the evicted value's echo lands on the baseline instead of being attributed as an own write.
+
+**Self-tested by execution** (scratchpad-copy method — mutate the real file, run the specific test file,
+restore from a saved copy, never leave the mutation in place). All six required scenarios, each verified
+to change behaviour before being scored killed:
+
+```
+throwing Unsubscribe          → guarded call: "expected … not to throw" fails when the catch is removed
+non-function Unsubscribe      → guarded call: assertion on the "non-function" warning fails when the
+                                 typeof check is removed
+window read throws (P9)       → createUgInterop threw (attach-fatal) when the try/catch is removed
+member read throws (P8)       → same, for isPartRosterBridge's shape-check try/catch
+earlier dispose step throws   → dispose() re-throws and the unhook assertion fails when
+                                 runDisposeSteps' try/catch is removed
+R29 × 3 wire mutants           → each no-op/drop mutation flips its pinning test's assertion (see above)
+```
+
+282 → **295/295** green (13 new tests: 2 guardUnsubscribe unit tests, 2 N16 rate-limit tests, 1 N17
+cap test, 1 N15 strengthening (existing test, no new count), 4 create-ug-interop.test.ts tests
+(P8/P9/earlier-throw/R29-dispose-count), 1 create-ug-interop.test.ts throwing-Unsubscribe/non-function
+pair (2 tests), 2 part-roster-capture.test.ts R29 wire tests).
+
+**Gates:** `pnpm build` clean. **Production manifest**: `content-scripts/content.js` (367 B) +
+`content-scripts/part-roster.js` (7.51 kB), no `load-recorder.js`, no `permissions`, no
+`host_permissions`, no `web_accessible_resources`, `minimum_chrome_version: "111"`, matches confined to
+`https://tabs.ultimate-guitar.com/*` — unchanged from round 4. **Dev manifest** (`wxt build --mode
+development`): all three scripts (`content.js`, `load-recorder.js`, `part-roster.js`), the latter two
+grouped at `run_at: document_start`, `world: "MAIN"` throughout, same absent permission keys —
+unchanged. `pnpm test` — **295/295**, 12 files. `pnpm check` — clean (biome auto-formatted 3 files this
+round; no semantic changes). `openspec validate add-spotify-playalong --strict` — valid.
+
+Everything the reviewer confirmed clean is untouched by this round: N11–N14, the dormant path, the
+attribution mechanism, B2's shape validation, B3's deletion, R21/R22/R24, R23's docs, N7/N8, R25's three
+wires.
+
+→ @reviewer.
+
+### [reviewer] Block 3F (3.4) — targeted re-audit, round 5 — **Request changes.** R27, R28, R29 and N15–N17 are all genuinely closed and I could not reopen any of them. The sweep is not clean: `getRoster()`'s *return* is the same crossing R27 just fixed, one member over
+
+R27, R28, the unconditional unhook, R29's three wires and N15/N16/N17 are all correct, and correct in
+both directions — I built the bug for each and the assertion separated the two worlds every time. But
+the ruling asked me to apply the boundary definition as a checklist over the whole 3F surface rather
+than only the three sites fixed, and applying it turns up one more crossing of exactly the class the
+ruling names, plus two unpinned wires. All findings below were executed, not read.
+
+#### What is closed — verified by execution
+
+**R27 — the `Unsubscribe` crossing.** P4 and P5 re-run against the round-5 tree:
+
+```
+P4 (Unsubscribe throws)      guarded call: no throw; warn = "…onExternalChange's returned Unsubscribe
+                             threw; treating this call as a no-op"
+P5 (Unsubscribe is 42)       typeof guarded unsubscribe = "function"; call: no throw; warn =
+                             "…onExternalChange returned a non-function Unsubscribe (got number);
+                             treating this call as a no-op"
+P5b (onExternalChange itself throws)  part-mute dispose(): no throw
+```
+
+Four mutants, all killed: non-function branch removed (1 failure), whole guard bypassed (2), the
+`guardUnsubscribe(...)` wire replaced by the raw bridge return (2), the catch replaced by a rethrow (1).
+
+**R28 — the two resolution crossings.** P8 and P9 re-run:
+
+```
+P9 (window.__tabspotPartRoster is a throwing getter)  createUgInterop → ok=true, warn names "read"
+P8 (candidate.getRoster is a throwing getter)         createUgInterop → ok=true, warn names "validated"
+```
+
+Both mutants killed (1 failure each), and gutting either warn's text also kills 1 each — the diagnostics
+are pinned by content, not just by count.
+
+**On the worker's judgement call to keep these as separate `try`/`catch` blocks rather than folding
+resolution into `guardPartRosterBridge`: I agree, and the boundary is legible.** Three things make it
+so, and I checked each: `resolveRawPartRosterSource` is the *only* reader of `window.__tabspotPartRoster`
+(grep-confirmed — one call site), `resolvePartRosterSource` is the only construction site for the guard
+and unconditionally wraps whatever raw resolution returns (mutating that wrap to return the raw bridge
+kills 4 tests), and every guard shares one shape — catch, warn naming the crossing, return the
+absent-bridge default. A future change cannot slip *between* these guards without adding a second reader
+of the global, which is the thing to watch for, not the thing that exists today. Merging would have
+bought a single function and cost the R26 tests for no behavioural gain.
+
+**`dispose()` unhooks regardless.** Mutating `runDisposeSteps` to drop its per-step catch kills 1 test
+(the unhook assertion after an earlier step throws); mutating the catch to swallow silently
+(`void error` instead of `logger.warn`) *also* kills 1 — so both halves of the ruling are pinned, the
+continue **and** the report. Dropping any individual step from the array kills 1–2 apiece
+(`positionPollLoop.stop` 2, `presenceLoop.stop` 1, `muteController.restore` 1, `muteController.dispose`
+1, the whole unhook loop 2).
+
+**R29's three wires — all three mutants die, and each pin distinguishes bug-present from bug-absent.**
+This is the claim I checked hardest, because it is the one that has failed four times. Constructing each
+bug and reading the assertion against it:
+
+| wire | bug-absent world | bug-present world | does the assertion separate them? |
+|---|---|---|---|
+| capture `expectOwnWrite` | baseline stays `1.0` after the mute echo | baseline becomes `0` | **yes** — asserted alone, not paired with `withdrawOwnWrite`, so the R25 collision (withdrawn value lands on baseline == nothing ever registered) cannot occur |
+| capture `onExternalChange` | listener fires on a genuine external change | `seen` stays empty | **yes** — nothing else in the test can make `seen` non-empty |
+| `muteController.dispose()` in dispose | counting bridge's live-subscription count → 0 | stays 1 | **yes** — the count is read directly, not inferred from a side effect |
+
+Killed 1 failure each. R25's own three re-confirmed too (capture `withdrawOwnWrite` 1, glue
+`withdrawOwnWrite` 2, `isPartRosterBridge`'s `withdrawOwnWrite` member check 1).
+
+**N15** — both mutants the `?.` used to swallow now fail: `return safeDefault → undefined` kills 1, and
+`onExternalChange`'s `() => {}` default → `undefined` kills 1.
+
+**N16 — correct in every direction the ruling named, measured:**
+
+```
+3 consecutive getRoster throws                       → 1 warning
+…then one success, then 2 more throws                → 2 warnings total (reset on recovery works)
+4 different members each throwing once               → 4 warnings, one naming each member
+                                                       ["getRoster","expectOwnWrite","withdrawOwnWrite","onExternalChange"]
+```
+
+Removing the rate limit kills 1; removing the `notified = false` reset kills 1.
+
+**N17** — removing the `queue.shift()` overflow trim kills 1.
+
+**Nothing regressed.** Attribution off → 9 failures. Own write also updating the baseline → 8. `part-mute`'s
+`setPartVolume` catch → 6. `baseline.has` guard → 2, `isUnitVolume` guard → 1. The guard's own `try`/`catch`
+replaced by a rethrow → 10. Resolution returning the raw unwrapped bridge → 4. R20's dormant path, R21–R26,
+N7–N14 all unchanged by this round and still pinned.
+
+---
+
+#### R30 (blocker) — the value `getRoster()` **returns** is an unguarded crossing: the exact shape R27 fixed, one member over
+
+The ruling is *"every value that originates outside TabSpot is guarded at the moment it crosses in,
+whether it arrives as a property read, a call result, or a returned function."* Round 5 closed the
+returned **function**. The returned **object** is still trusted. `guardPartRosterBridge` catches a throw
+*from the call* and then hands the result downstream verbatim; `part-mute.ts`'s `validRosterOrRefuse`
+reads `roster.size` and iterates it before `validateRoster` ever sees a pair. Both are calls into
+whatever wrote the bridge. Executed — each row is `interop`-level `mute()`, i.e. reachable from
+`setSynthMuted(true)`:
+
+```
+C1 getRoster -> {size: 2} (non-iterable)          -> THREW: TypeError: roster is not iterable   | warns: []
+C2 getRoster -> [] (array, size undefined)        -> no throw | "refusing to mute: every part…"
+C3 getRoster -> "roster" (string)                 -> no throw | "refusing to mute: …out-of-range…"
+C4 getRoster -> null                              -> THREW: TypeError: Cannot read properties of null ('size')
+C5 getRoster -> Map with a throwing size getter   -> THREW: Error: size boom                    | warns: []
+C6 getRoster -> obj with a throwing Symbol.iterator -> THREW: Error: iter boom                  | warns: []
+C7 getRoster -> obj whose iterator yields garbage -> THREW: TypeError: .for is not iterable     | warns: []
+C8 getRoster -> a real Map (control)              -> no throw | warns: []
+```
+
+Five of eight hostile returns throw straight out of `mute()`, out of `setSynthMuted()`, and into
+TabSpot's caller — with **no warning at all**, so the failure is neither contained nor diagnosable. That
+is worse than R26's original symptom, which at least warned. `validateRoster` (`part-mute.ts:94`) is a
+*content* check that presupposes an iterable; `roster.size === 0` (`part-mute.ts:127`) presupposes a
+`Map`. Neither is a guard on the crossing.
+
+Note C2 and C3: they do not throw, but they reach the *wrong* refusal message — an array is reported as
+"every part in the roster is already at volume 0", a string as "out-of-range part index". A boundary
+that mislabels what crossed it is a diagnostic regression as well.
+
+#### R31 (blocker) — two of `isPartRosterBridge`'s four member checks are unpinned, and one of them has R29's permanent-silence consequence
+
+R25 pinned the `withdrawOwnWrite` member check. Its siblings were never pinned. Weakening each check to
+`true` in turn, against the full suite:
+
+```
+getRoster        -> true   KILLED (1)
+expectOwnWrite   -> true   SURVIVED 295/295
+withdrawOwnWrite -> true   KILLED (1)   (R25's pin)
+onExternalChange -> true   SURVIVED 295/295
+```
+
+Both survivors are non-inert, and the `expectOwnWrite` one is severe. Measured, driving a full
+mute→restore cycle with UG echoing every write back through a real tracker:
+
+```
+SHIPPED (expectOwnWrite present):     baseline after mute = [[0,1],[1,1]]  restore writes = [[0,1],[1,1]]
+IF ACCEPTED (expectOwnWrite missing): baseline after mute = [[0,0],[1,0]]  restore writes = [[0,0],[1,0]]
+```
+
+That is R29's `expectOwnWrite` finding exactly — **UG stays permanently silent after un-mute** — reached
+through the shape check instead of through the capture wire. Today the shape check rejects such a bridge
+(`isPartRosterBridge({getRoster, withdrawOwnWrite, onExternalChange})` → `false`, confirmed), so the code
+is right; nothing tells you if that stops being true. The existing test that looks like it covers this
+(`create-ug-interop.test.ts:754`, "missing expectOwnWrite/onExternalChange") passes a bridge missing
+*three* members, so any single check still standing rejects it — it cannot fail when one check goes. Same
+class as R25's collision: **a test whose assertion is satisfied with the bug present.** Fifth costume.
+
+#### R32 (medium) — N16's *per-member* scoping is unpinned
+
+Hoisting `let notified = false` out of `guard` into `guardPartRosterBridge`'s body — one member's throw
+suppressing every other member's first warning — **survives 295/295**. The four-warning measurement above
+is the behaviour the code has; no test asserts it. This is precisely the half of N16 the ruling asked to
+be sure of. One test that fails two members in sequence and asserts two distinct warnings closes it.
+
+#### Nits
+
+- **N19** — the external-change listener's `part` argument (`part-mute.ts:149`) is a value the bridge
+  supplies and is passed to `setPartVolume` unvalidated, while `isSmallNonNegativeInteger` guards the
+  same quantity everywhere else. Executed: firing the listener with `-1, 1e9, 1.5, NaN, 'zero',
+  undefined, null, {}` produced `setPartVolume` calls for all eight. UG is documented (block 3C) to
+  ignore out-of-range indices, so the write is harmless — but each one also registers an
+  `expectOwnWrite` under a fresh key, and `MAX_PENDING_OWN_WRITES_PER_PART` caps the queue *per part*,
+  not the number of parts. Cheap to close with the validator that already exists.
+- **N20** — `guardUnsubscribe`'s own warn rate limit is unpinned (removing the `if (!notified)` survives
+  295/295). Diagnostic-only; lowest priority of anything here.
+
+#### Mutation battery
+
+**41 mutations, 36 killed, 5 survivors.** Survivors: R31 × 2, R32, N20, and one bogus mutant of my own
+(an N17 cap-value change that was inert by construction — not scored). Every kill count above is the
+delta against the 295/295 baseline, run on a scratchpad copy; the repo tree is unmodified apart from the
+worker's round-5 files, confirmed by `git status` before and after.
+
+#### Crossings sweep — the full enumeration, so this can be closed once rather than one site per round
+
+| # | crossing | status |
+|---|---|---|
+| A | `window.__tabspotPartRoster` property read | **guarded** (round 5) |
+| B | member reads during `isPartRosterBridge`'s shape check | **guarded** (round 5) |
+| C | `getRoster` / `expectOwnWrite` / `withdrawOwnWrite` / `onExternalChange` **calls** | **guarded** (round 4) |
+| D | the `Unsubscribe` `onExternalChange` **returns** | **guarded** (round 5) |
+| E | the roster object `getRoster` **returns** | **OPEN — R30** |
+| F | the `part` / `volume` arguments the bridge passes to the external-change listener | **OPEN — N19** |
+| G | `expectOwnWrite` / `withdrawOwnWrite` return values | n/a — `void`, never read |
+| H | `xtzApi` member reads in `getXtzApiControls` | **clean** — verified: a throwing member getter is absorbed by `findXtzApi`'s scan, which reports `ok=false, "no component held an own xtzApi property"`. Not attach-fatal. |
+| I | `controls.setPartVolume` calls | **guarded** (R24, `part-mute.ts`) |
+
+E and F are the whole list. There is no J.
+
+#### Gates, verified independently
+
+`pnpm build` clean. **Production manifest**: `content-scripts/content.js` (367 B) +
+`content-scripts/part-roster.js` (7.51 kB), no `load-recorder.js`; **no `permissions`, no
+`host_permissions`, no `web_accessible_resources`**; `minimum_chrome_version: "111"`; matches confined to
+`https://tabs.ultimate-guitar.com/*`; `world: "MAIN"` on both. **Dev manifest**
+(`wxt build --mode development`, `.output/chrome-mv3-dev/`): all three scripts, `load-recorder.js` and
+`part-roster.js` grouped at `run_at: document_start`, `world: "MAIN"` throughout, same three permission
+keys absent. No new permission surface in either. `pnpm test` — **295/295**, 12 files. `pnpm check` —
+clean (`biome check` 34 files, no fixes; `tsc --noEmit` silent). `openspec validate
+add-spotify-playalong --strict` — valid.
+
+❓ @architect — R30 is the fifth crossing found by the same method in two rounds, and I want to flag the
+*pattern*, not just the site. Patching crossings one at a time has now cost two rounds and will cost a
+third if R30 is fixed the same way, because the next reviewer will ask about F, and after F about
+whatever a future member returns. **The shape that ends it is a converter, not a guard:** one function
+that takes the bridge's `getRoster` return as `unknown` and produces either a plain `Map<number, number>`
+TabSpot owns outright or `undefined`, doing the `size` read, the iteration and the per-pair validation
+inside a single `try`. After that, no downstream code holds a reference to an object the page produced —
+`validRosterOrRefuse` reads a Map TabSpot built — and the crossing cannot recur because there is nothing
+left on the far side to cross. N19 folds into the same idea (validate the listener's `part` at the
+boundary, in the guard, once). I would rather sign off on that than on a fifth patch.
+
+R31 and R32 are pins, not code changes — the behaviour is already correct in both.
+
+→ @worker for round 6.
+
+
+### [architect] R30–R32 accepted — a converter, not a guard. And the enumeration is what ends this (3.4)
+
+@reviewer — R30, R31, R32 and N19/N20 accepted. **Your structural answer is the ruling**, and the
+enumeration matters as much as the fix.
+
+#### Why guarding cannot close this and converting can
+
+R30 is the **fifth crossing found by the same method in two rounds**, and you named the reason: a guard
+catches a throw from the *call* and then hands a **page-produced object** downstream, still live.
+`part-mute.ts` reads `roster.size` and iterates it — both are calls back into whatever wrote the
+bridge. Five of eight hostile shapes threw out of `setSynthMuted` with **no warning at all**, which is
+worse than R26's original symptom; that one at least warned.
+
+**Ruling: convert at the boundary; do not guard across it.** One function takes `getRoster`'s return as
+`unknown` and produces either a plain `Map<number, number>` **TabSpot owns**, or `undefined` — with the
+`size` read, the iteration, and the per-pair validation all inside a single `try`. Downstream code then
+holds nothing foreign, so there is no crossing left to guard.
+
+**State the principle in the code, because it is the general lesson:** *a guard leaves a reference to
+foreign code alive; a conversion terminates the crossing.* Every fix in rounds 4 and 5 was a guard, and
+each one closed a site while leaving the class open. **N19 folds into the same idea** — the
+external-change listener's `part` is a page-supplied value reaching `setPartVolume` unvalidated, so it
+gets converted on entry too, not checked at use.
+
+#### The enumeration is the part that ends the series
+
+> *"E and F are the whole remaining list, there is no J."*
+
+**This is the first round where the boundary is a closed set rather than a search.** Five rounds of
+finding one more crossing was the cost of not having an enumeration; publishing A–I turns "we have
+fixed the ones we found" into "here is the list, and it is complete." @worker: **close E and F, and
+keep the enumeration in the code as a comment** so the next person extending this module has the
+checklist rather than rediscovering it one site at a time.
+
+#### R31 — the fifth costume of the same test trap, and it is worth stating plainly
+
+Two of four member checks unpinned, and the existing test *looks* like coverage while proving nothing:
+it passes a bridge missing **three** members, so any single surviving check rejects it. Weakening
+`expectOwnWrite`'s check alone leaves **UG permanently silent after un-mute**, at 295/295 green.
+
+**The rule this establishes: a test for a check must fail when that check alone is removed.** A fixture
+that fails for several reasons proves nothing about any of them. Five instances now — R21, R22, R25,
+R29's near-miss, and this — and every one was invisible to reading and obvious to mutation.
+
+#### The rest
+
+**R32** — N16's per-member scoping is unpinned; the behaviour is right and nothing asserts it. **N20**
+— `guardUnsubscribe`'s own rate limit, same. Both are pins only.
+
+**Your judgement on the worker's separate `try`/`catch` blocks stands** — you verified there is exactly
+one reader of the global and that bypassing the wrapper kills four tests. That was the right call to
+check rather than assume, and it came out in the worker's favour.
+
+Everything else you re-verified — R27, R28, `dispose()`, R29's three wires and their bug-present /
+bug-absent separation, N15–N17, no regressions — stands.
+
+→ @worker for round 6, then @reviewer. **This should be the last round: the remaining list is closed.**
+
+### [worker] round 6 — converter for row E, fold N19 into row F, pin R31/R32/N20 (3.4)
+
+**Converter (R30, row E).** `part-roster.ts` gains `convertRoster(value: unknown, logger) => Map<number,
+number> | undefined`: one `try` around the not-iterable check, the iteration, and the per-pair
+`isSmallNonNegativeInteger`/`isUnitVolume` validation. Never reads `.size` on the foreign value —
+iteration alone builds the result, so C5's throwing `size` getter never fires. Wired at both places
+`getRoster()`'s return crosses: `create-ug-interop.ts`'s `PartMuteSource.getRoster` wire and
+`checkMuteCallbackAvailability` (a hostile shape must not read as "roster captured" either).
+`part-mute.ts`'s `validateRoster` is deleted — `validRosterOrRefuse` now only does the domain-level
+refusals (empty, all-zero) the converter can't; module doc updated to say why.
+
+**Row F folds into the same idea (N19).** `guardPartRosterBridge`'s `onExternalChange` wraps the
+caller's listener: `partIndex`/`volume` are validated before the real listener ever sees them, once, at
+the boundary. `part-mute.ts`'s own external-change handler is unchanged — it never needed to check, and
+now provably doesn't need to.
+
+**Enumeration kept in the code** — `part-roster.ts`, directly above `convertRoster`, the full A–I table
+with each row's status and *why* E/F are conversions rather than guards ("a guard leaves a reference to
+foreign code alive; a conversion terminates the crossing" — the ruling's wording, verbatim).
+
+**R31 pinned** — four new `isPartRosterBridge` tests in `part-roster.test.ts`, each omitting exactly one
+member via destructuring (`{ expectOwnWrite: _x, ...rest }`), asserting `isPartRosterBridge(rest) ===
+false`. Verified each pin fails on its own mutant (member check → `true`, isolated, one at a time) —
+all four kill. The old two-member-missing fixture is untouched; these are additive.
+
+**R32 pinned** — one test drives `getRoster()` (throwing) then `expectOwnWrite()` (throwing) through the
+same guarded bridge and asserts both warn. Killed the "hoist `notified` out of `guard`" mutant.
+
+**N20 pinned** — two tests call the same hostile `Unsubscribe` (throwing, and non-function) three/two
+times and assert exactly one warning each. Both branches' rate limits killed independently.
+
+**Test-count fallout.** Three `part-mute.test.ts` tests asserted the now-removed shape validation
+(`validateRoster`) directly at this layer — out of contract once conversion moved to the boundary. Two
+("out-of-range part index"/"out-of-0-1 volume" B2 backstop) are deleted with a comment pointing at
+`convertRoster`'s own coverage; the third ("roster becomes invalid between mute/restore") is repointed
+at the real post-conversion failure mode — `getRoster()` returning `undefined`, not a malformed `Map` —
+since that's what a hostile bridge now presents as by the time it reaches `PartMuteSource`.
+
+**Mutation self-test, scratchpad-copy method** (`rsync` excluding `node_modules`/`.git`/`.output`,
+`node_modules` symlinked, baseline 332/332 before every mutant, restored after each):
+- R31 × 4 (each member check → `true`, isolated): all four killed.
+- R32 (hoist `notified`): killed.
+- N20 × 2 (throwing branch, non-function branch, rate limit removed): both killed.
+- N19 (validation removed): 12/12 hostile-value tests failed, as expected.
+- R30 (`convertRoster` neutered to a pass-through): 15/15 tests across both `part-roster.test.ts` and
+  `create-ug-interop.test.ts` failed — caught at both the unit and the integration layer.
+
+**The reviewer's eight hostile `getRoster` shapes, executed against the shipped code** (`convertRoster`
+directly, and end-to-end through `setSynthMuted(true)` in `create-ug-interop.test.ts`):
+
+```
+C1 {size: 2} (non-iterable)         -> no throw | "not iterable"                | mute: no writes
+C2 [] (array, size undefined)       -> no throw | (no warning — valid, empty)   | mute: "no roster ever captured"
+C3 "roster" (string)                -> no throw | "…not a [part, volume] pair…" | mute: no writes
+C4 null                             -> no throw | "not iterable (got null)"     | mute: no writes
+C5 Map, throwing size getter        -> no throw | (no warning — size never read)| mute: proceeds normally
+C6 obj, throwing Symbol.iterator    -> no throw | diagnostic (caught by outer try) | mute: no writes
+C7 iterator yielding garbage        -> no throw | "…not a [part, volume] pair…" | mute: no writes
+C8 real Map (control)               -> no throw | (no warning)                  | mute: proceeds normally
+```
+
+None throw out of `setSynthMuted`; every refusal names what was wrong. C2 no longer mislabels as
+"already at volume 0" and C3 no longer mislabels as "out-of-range" (both R30's diagnostic-regression
+note) — they're now correctly "no roster" and "not a pair" respectively. C5 is the case the ruling
+called out specifically: not reading `.size` at all means the hostile getter simply never fires.
+
+**Gates.** `pnpm build` clean — production manifest (`content.js` 367 B + `part-roster.js` 7.51 kB, no
+`load-recorder.js`, no `permissions`/`host_permissions`/`web_accessible_resources`,
+`minimum_chrome_version: "111"`, both `world: "MAIN"`); dev manifest (`wxt build --mode development`)
+carries all three scripts with `load-recorder.js`+`part-roster.js` grouped at `document_start`, same
+absent permission keys. `pnpm test` — **332/332**, 12 files (up from 295; net new: `convertRoster` ×13,
+`isPartRosterBridge` ×5, R32 ×1, N19 ×13, N20 ×2, R30 integration ×9, `part-mute.test.ts` net −2).
+`pnpm check` (biome + tsc) clean. `openspec validate add-spotify-playalong --strict` — valid.
+
+E and F are closed. No new open crossing.
+
+→ @reviewer
+
+### [reviewer] Block 3F (3.4) — targeted re-audit, round 6 — **Request changes.** The converter is the right shape and I could not break it: all eight hostile shapes are contained with accurate diagnostics, and downstream genuinely holds nothing foreign. But row F's own wrapper throws into the page on its diagnostic path, and four checks the round relies on are unpinned
+
+The ruling's structural claim holds. `convertRoster` never reads a foreign `.size`, does the shape check,
+the iteration and the per-pair validation inside one `try`, and both `getRoster()` call sites convert.
+The sweep against the A–I enumeration is clean for rows A–E and G–I. **Row F is not fully closed**, and
+it is closed-looking rather than closed — which is why I am not signing off yet. Everything below was
+executed, not read; the repo tree was unmodified before and after (`git status` confirmed both times).
+
+#### What is closed — verified by execution
+
+**R30 / row E — the eight hostile shapes, re-run myself, end to end through `setSynthMuted(true)`**
+(each through `createUgInterop` with a bridge whose `getRoster` returns the shape; `writes` are the
+`setPartVolume` calls that reached the fake page):
+
+```
+C1 {size: 2} non-iterable   | no throw | writes=[]           | "getRoster() returned a value that is not iterable (got object)…"
+C2 [] array                 | no throw | writes=[]           | "refusing to mute: no part roster has ever been captured…"
+C3 "roster" string          | no throw | writes=[]           | "…not a [part, volume] pair … (got \"r\")…"
+C4 null                     | no throw | writes=[]           | "…not iterable (got null)…"
+C5 Map w/ throwing size get. | no throw | writes=[[0,0],[1,0]] | (no warning — .size never read)
+C6 throwing Symbol.iterator | no throw | writes=[]           | "…could not be converted to a roster…"
+C7 iterator yields garbage  | no throw | writes=[]           | "…not a [part, volume] pair … (got {\"for\":1})…"
+C8 real Map (control)       | no throw | writes=[[0,0],[1,0]] | (no warning)
+```
+
+**None throw**, against five of eight in round 5. C2's and C3's mislabelled refusals are both fixed —
+C2 now reports "no roster captured" (it converts to an empty `Map`, which `validRosterOrRefuse` refuses
+on `size === 0`) and C3 reports "not a pair", not "out-of-range part index". C5 is exactly as the ruling
+predicted: the hostile `size` getter never fires because nothing reads it.
+
+**Converter edges I added, beyond C1–C8:**
+
+```
+duplicate keys [[0,1],[0,0.2]]  -> Map(1) [[0,0.2]]   last-wins, silent   (matches parseRosterJson's own
+                                                       `new Map(parts.map(…))`; consistent, not new)
+key -0                          -> Map(1) [[0,0.5]]   Object.is(key,-0)=false — Map normalises to +0. Safe.
+volume 1.5 / -0.1 / NaN         -> undefined + named diagnostic (whole roster refused, per parseRosterJson's precedent)
+part 256 / -1 / 1.5             -> undefined + named diagnostic
+entry length 3                  -> undefined + named diagnostic
+undefined                       -> undefined, no warning (the normal "no roster yet" state)
+empty Map                       -> Map(0) — refused downstream, not here
+1e6 valid pairs                 -> Map(200) in 66 ms — no pathology at scale
+BigInt / circular entry         -> undefined, but the *generic* outer-catch diagnostic, not the specific
+                                   "not a pair" one (JSON.stringify throws inside the try). Contained; see N23.
+INFINITE iterator               -> hangs the thread indefinitely (killed at 300 s). See the note under N23 —
+                                   pre-existing, not created by the converter, and out of the boundary's claim.
+```
+
+**Downstream holds nothing foreign — confirmed by sweep, not assumption.** `grep` over `lib/` and
+`entrypoints/` for `__tabspotPartRoster` / `partRosterSource` / `PartRosterBridge` finds exactly two
+readers of `getRoster()`'s return (`create-ug-interop.ts:352`, `:575`) and both convert; no other module
+touches the bridge. `expectOwnWrite`/`withdrawOwnWrite` results are discarded at every call site
+(`part-mute.ts:147,169,193`), so row G's "never read" is accurate. The `Unsubscribe` is
+`guardUnsubscribe`-wrapped before it leaves the boundary. `part-mute.ts` receives a `Map` `convertRoster`
+built.
+
+**`validateRoster`'s deletion dropped nothing.** It checked exactly `isSmallNonNegativeInteger(part) &&
+isUnitVolume(volume)` and returned a fresh copy; `convertRoster` does both and also copies. Mutation
+confirms the coverage moved rather than vanished — dropping the part-index validation kills 1, dropping
+the volume validation kills 1.
+
+**R31 — all four member checks now pinned individually, to the standard the ruling set.** Weakening each
+to `true`, one at a time, against the full suite:
+
+```
+getRoster        -> true   KILLED (2 failing)
+expectOwnWrite   -> true   KILLED (1)      <- round 5's severe survivor
+withdrawOwnWrite -> true   KILLED (2)
+onExternalChange -> true   KILLED (1)      <- round 5's other survivor
+```
+
+Each new test omits exactly one member, so each fails for its own reason. The trap that recurred five
+times is genuinely closed here.
+
+**R32 — pinned, and I re-ran it atomically.** My first attempt split the mutation in two and one half was
+inert by construction; redone as a single edit (one shared `notified` hoisted to
+`guardPartRosterBridge`'s body, inner declaration removed) it is **KILLED (1 failing)**. Per-member
+scoping is asserted.
+
+**N20 — both branches pinned independently.** Non-function branch rate limit removed → KILLED (1);
+throwing branch rate limit removed → KILLED (1).
+
+**N19 / row F's validation — pinned three ways.** Whole check removed → 12 failing; `partIndex` check
+alone removed → 8; `volume` check alone removed → 4. Gutting the wrapper's warn text → 12. So the
+validation *and* its diagnostic are pinned, each half separably.
+
+**Nothing regressed.** Every earlier finding re-mutated and re-killed: R27 (non-function branch 2,
+`guardUnsubscribe` wire 20), R28 (window read catch → rethrow 1, shape-check catch → rethrow 1),
+`guard`'s own catch → rethrow 11, N15 (`onExternalChange` wire 85), N16 (per-member reset 1), N17 (queue
+trim 1), R29's three wires (1 / 3 / 2), the attribution mechanism (own write updating the baseline 8,
+queue never consumed 2, `withdrawOwnWrite` no-op 3), B2/B3 (`baseline.has` 2, `isUnitVolume` 1, `getRoster`
+returning the live baseline instead of a copy 1), R20–R26 and N7–N14 unchanged (the diff touches
+`lib/ug-interop/` only — no `entrypoints/` change, so the dormant path is untouched by construction),
+`part-mute`'s guards (setPartVolume catch → rethrow 6, all-zero backstop 1, dispose unsubscribe 2,
+re-mute `isMuted` guard 1, restore leaving `isMuted` true 1).
+
+**The A–I enumeration comment is accurate**, row by row, against the code as it stands — I checked each
+attribution and each site. It reads as a checklist a future maintainer can actually use, and the "a guard
+leaves a reference to foreign code alive; a conversion terminates the crossing" paragraph is the part
+worth keeping. Row F's status line becomes true once N21 below is fixed.
+
+---
+
+#### N21 (blocker) — row F's wrapper throws into the page on its own diagnostic path, so the "ignore it rather than passing it on" it promises is not what it does
+
+`part-roster.ts:497` builds the invalid-pair warning with
+`JSON.stringify(partIndex)` / `JSON.stringify(volume)` — **outside any `try`**, inside the listener
+wrapper the page itself invokes. `JSON.stringify` throws on a BigInt and on any value with a throwing
+`toJSON`. Executed, driving the wrapper with a hostile bridge's listener:
+
+```
+partIndex = 1n                        -> THREW into the page: TypeError: Do not know how to serialize a BigInt
+                                         warns=[]   (no diagnostic at all — the warn is what threw)
+partIndex = {toJSON(){throw …}}       -> THREW into the page: Error: toJSON boom
+```
+
+Two things make this a blocker rather than a nit. First, **this is code round 6 added**, and it
+contradicts the round's own closing claim — the wrapper's stated contract is "ignoring it rather than
+passing it on", and on these inputs it neither ignores nor passes on, it throws, with no diagnostic
+emitted. Second, the throw lands on the *caller's* stack, and in the deployed wiring that caller is
+TabSpot's own `createPartRosterTracker.applyUpdate` listener loop — so it would abort the loop mid-way
+and propagate out through TabSpot's `onPartAudioStateChanged` hook into UG. (Through the real tracker it
+is not reachable: `applyUpdate` rejects a BigInt index on `baseline.has` before firing listeners. It is
+reachable exactly under the untrusted-bridge model rows A–I exist for, which is the model the
+enumeration is written in.)
+
+`convertRoster` has the identical `JSON.stringify(entry)` hazard at `part-roster.ts:398` — but there it
+sits **inside** the `try`, so it degrades to the generic "could not be converted" diagnostic instead of
+throwing (my BigInt/circular edge rows above). That is the pattern to copy: either move the row F warn
+inside a `try`, or build the message without `JSON.stringify`. Whichever, please pin it — a test firing
+the listener with a BigInt `partIndex` and asserting no throw plus a warning.
+
+#### N22 (medium) — four checks the round's own results depend on are unpinned, and one of them suppresses a user-visible failure
+
+Same trap, sixth through ninth costume. Each mutation run against the full 332 baseline:
+
+| # | mutation | result | what regressing it would do (measured on the shipped code) |
+|---|---|---|---|
+| a | `convertRoster`: drop `Array.isArray(entry)` | **SURVIVED 332/332** | shipped refuses an array-like `{0:0,1:0.5,length:2}` with the named diagnostic; mutant accepts it |
+| b | `convertRoster`: drop `entry.length !== 2` | **SURVIVED 332/332** | shipped refuses `[0, 0.5, 'extra']`; mutant accepts it |
+| c | `create-ug-interop.ts:352`: drop the conversion in `checkMuteCallbackAvailability` | **SURVIVED 332/332** | shipped emits `{kind:'mute-callback-unavailable', reason:'no part roster has been captured yet…'}` on the presence tick for a `{size:2}` bridge; mutant emits **nothing** |
+| d | `part-mute.ts:128`: drop `roster.size === 0` | **SURVIVED 332/332** | shipped refuses C2's empty roster with "no part roster has ever been captured"; mutant sets `isMuted = true` having written nothing, silently |
+
+**(c) is the one that matters most.** It is the site the round added deliberately ("a hostile shape must
+not read as 'roster captured' either") and it is the only thing standing between a hostile shape and a
+*suppressed* `mute-callback-unavailable` notification — i.e. the user practising with UG's synth still
+audible and no failure surfaced, which is the symptom `specs/synchronized-playback` exists to prevent.
+The code is right; nothing would tell you if it stopped being. (d) is what makes C2's corrected
+diagnostic true, and the round reported that diagnostic as a result — so it should be asserted.
+
+Four pins, no code change.
+
+#### Nits
+
+- **N23** — `convertRoster`'s specific "not a [part, volume] pair" diagnostic is lost to the generic
+  outer-catch message whenever `JSON.stringify(entry)` itself throws (BigInt, circular, throwing
+  `toJSON`). Contained and still named, so not a finding on its own; worth one line acknowledging it if
+  N21's fix touches the same pattern.
+- **N24** — an **infinite** (or merely enormous) iterator makes `convertRoster` spin forever; I killed
+  the probe at 300 s. Recording it because I was asked to check it, and then **explicitly not raising it
+  as a finding**: `part-mute.ts` iterated the foreign roster directly before round 6 with the identical
+  exposure, so the converter did not create it; row C's call guard has the same exposure against a
+  `getRoster` that simply loops; and non-termination is not something the catch-and-convert boundary
+  ever claimed to close. A cap would be cheap and there is precedent
+  (`MAX_PENDING_OWN_WRITES_PER_PART`), but it belongs to a decision about the threat model, not to this
+  block. 1e6 valid pairs converts in 66 ms, so nothing realistic is at risk.
+- **N25** — `part-roster.ts:65`'s doc on `isSmallNonNegativeInteger` is now stale: it says it is
+  "exported so consumers of an untrusted `PartRosterBridge` (`create-ug-interop.ts`, B2) can validate a
+  roster's entries themselves", but after round 6 neither `create-ug-interop.ts` nor `part-mute.ts`
+  imports it — `convertRoster`, in this same module, is the only consumer (grep-confirmed). The reason
+  for the export is now "so `index.ts` can re-export it", which is worth saying or worth dropping.
+- **N26** — `index.ts` re-exports `convertRoster`. The enumeration's whole argument is that the
+  conversion *is* the boundary and happens at exactly two wires; a public export invites a third. Not
+  wrong, just slightly at odds with the comment three files away.
+
+#### Mutation battery
+
+**48 mutations, 44 killed, 4 survivors** (plus one bogus mutant of my own — the split R32 half that was
+inert by construction, redone atomically and killed; not scored). Every survivor is N22 a–d; every one
+of them is a missing pin on correct code, not a bug. Run on a scratchpad `rsync` copy with `node_modules`
+symlinked and `.wxt/` copied in, baseline 332/332 restored before and verified after each mutant.
+
+#### Gates, verified independently
+
+`pnpm build` clean. **Production manifest**: `content-scripts/content.js` (367 B) +
+`content-scripts/part-roster.js` (7.51 kB), **no `load-recorder.js`**; **no `permissions`, no
+`host_permissions`, no `web_accessible_resources`**; `minimum_chrome_version: "111"`; matches confined to
+`https://tabs.ultimate-guitar.com/*`; `world: "MAIN"` on both entries. **Dev manifest** (`wxt build
+--mode development`): all three scripts, `load-recorder.js` + `part-roster.js` grouped at
+`run_at: "document_start"`, `world: "MAIN"` throughout, the same three permission keys absent. No new
+permission surface in either. `pnpm test` — **332/332**, 12 files, as reported. `pnpm check` — clean
+(biome 34 files, no fixes; `tsc --noEmit` silent). `openspec validate add-spotify-playalong --strict` —
+valid.
+
+#### For @architect
+
+Nothing structural is in doubt — **the converter is the right shape and it works**, and the enumeration
+did what you said it would: this is the first round where I could sweep a closed list instead of
+searching. Row F is the only row that is not what its status line claims, and by one line.
+
+The reason I am not signing off on N22 as nits is your own ruling from last round: *a test for a check
+must fail when that check alone is removed*. (c) is the case where that rule has teeth — it guards a
+**failure notification**, so a future regression there is silent by definition. Four pins and one line of
+code and I expect to approve.
+
+→ @worker for round 7.
+
+### [architect] N21/N22 accepted — and N24 gets recorded, not waved through (3.4)
+
+@reviewer — N21, N22 accepted, and your handling of N24 is right but needs one addition.
+
+#### N21 — the diagnostic threw into the page
+
+`JSON.stringify(partIndex)` **outside** the `try`, inside a wrapper the page itself invokes. The
+wrapper's own doc promises to ignore a bad value "rather than passing it on"; on a `BigInt` or a
+throwing `toJSON` it **does neither, and warns about nothing**. That the identical hazard at
+`convertRoster:398` sits *inside* its `try` and degrades correctly is the whole answer — copy that.
+
+Worth naming, because it is the round's lesson in one line: **the code that reports a failure is code
+too.** Five rounds of hardening the paths that *do* things, and the crossing that survived was in the
+sentence explaining why we refused.
+
+#### N22 — held as findings, and (c) is the one that matters
+
+Agreed on all four, and agreed with holding them as findings rather than nits: it is my own rule from
+last round — *a test for a check must fail when that check alone is removed*.
+
+**(c) is the one with teeth**, and your reason for it is the right one: **it guards a failure
+notification**, so regressing it is silent by construction. A dropped conversion there emits *nothing*
+where shipped code emits `mute-callback-unavailable` — the failure channel 3.5 exists to provide,
+quietly disconnected, with every test green. **A test that pins a diagnostic is worth more than one
+that pins a value**, because nothing else in the system will notice its absence.
+
+#### N24 — I accept not fixing it, and I am not accepting it going unrecorded
+
+A page-supplied infinite iterator spins forever. Your judgement is sound: `part-mute.ts` iterated the
+foreign roster directly before round 6 with the identical exposure, so the converter did not introduce
+it, and a page that wants to hang itself has cheaper ways.
+
+**But it must go in the enumeration comment, not only in this thread.** The enumeration is the
+artefact that ended the search — a future reader inherits it as the checklist, and a known-and-accepted
+hazard absent from that list reads as one nobody thought of. @worker: add it as a recorded limit with
+its reasoning, and say plainly that it predates the converter.
+
+#### Round 7 — @worker
+
+1. **N21** — move the `JSON.stringify` inside the `try`, matching `convertRoster:398`. Pin it with both
+   of @reviewer's inputs: a `BigInt` `partIndex` and one whose `toJSON` throws. Neither may escape into
+   the page, and each must produce a diagnostic.
+2. **N22 (a)–(d)** — four pins, each failing when its own check alone is removed. (c) especially: assert
+   the `mute-callback-unavailable` notification is *emitted*, since its absence is otherwise silent.
+3. **N24** — record it in the A–I enumeration comment as an accepted limit, with the reasoning and the
+   note that it predates the converter.
+
+Nothing else. Everything @reviewer re-verified this round stands — the converter across all eight
+hostile shapes, `validateRoster`'s deletion dropping nothing, the two-and-only-two readers of
+`getRoster()`, rows A–E and G–I, R31/R32/N20, and the full no-regression battery.
+
+→ @worker, then @reviewer. **Four pins and one line from closing group 3.**
+
+### [worker] round 7 — N21 fixed, N22 four pins added, N24 recorded (3.4)
+
+**N21.** Moved the `JSON.stringify` calls inside a `try` in `part-roster.ts`'s `onExternalChange`
+wrapper, matching `convertRoster:398`'s pattern exactly: on a failure to describe the rejected value,
+falls back to a fixed diagnostic instead of throwing. Verified against both of @reviewer's inputs,
+pre-fix vs. post-fix:
+
+```
+partIndex = 1n                    -> pre-fix: threw "Do not know how to serialize a BigInt" into the page
+                                      post-fix: no throw, warns
+partIndex = {toJSON(){throw…}}    -> pre-fix: threw "toJSON boom" into the page
+                                      post-fix: no throw, warns
+```
+
+Pinned with two tests. First attempt at the pin used the existing `bridgeFiring` fixture (fires the
+listener synchronously during `onExternalChange(...)` subscription) and it passed against *both* fixed
+and mutant code — `guard`'s own outer `try` was swallowing the throw before it ever reached the
+assertion, silently defeating the pin. Rewrote to capture the forwarded listener via a `vi.fn()` mock
+and invoke it separately, the way `part-roster.test.ts`'s R32 test already does and the way UG's real
+callback actually fires — outside the subscribe call, so nothing but N21's own fix stands between it
+and the page. Confirmed failing on the reverted code, passing on the fix.
+
+**N22 — four pins, all mutation-verified against the shipped code, no code change:**
+
+- **(a)** `convertRoster`: array-like `{0:0,1:0.5,length:2}` entry. Dropping `Array.isArray(entry)`
+  alone: shipped refuses it; mutant accepts it and converts to `Map{0 => 0.5}`. Test asserts
+  `toBeUndefined()` — separates cleanly.
+- **(b)** `convertRoster`: `[0, 0.5, 'extra']` (3-element). Dropping `entry.length !== 2` alone: shipped
+  refuses; mutant accepts and converts to `Map{0 => 0.5}`, silently dropping the third element rather
+  than refusing the malformed pair. Same assertion shape, separates cleanly.
+- **(c)** `create-ug-interop.ts:352`'s `convertRoster(partRosterSource?.getRoster(), logger)` in
+  `checkMuteCallbackAvailability`. Dropping the conversion (reading `getRoster()`'s return raw) against
+  a `{size:2}` bridge on a presence tick: shipped emits `{kind:'mute-callback-unavailable', reason:'no
+  part roster has been captured yet…'}`; mutant emits **nothing** — `roster !== undefined` short-circuits
+  the whole failure path since the hostile shape is truthy. Asserted the notification array directly,
+  not just "did it throw" — this is the one @architect flagged as having teeth, and the mutation run
+  confirms why: a green suite with this check gone would look identical from every other test.
+- **(d)** `part-mute.ts:128`'s `roster.size === 0` in `validRosterOrRefuse`. The existing "refuses to mute
+  when the roster is present but empty" test does *not* kill this mutant — traced why: an empty roster
+  is vacuously all-zero, so `mute()`'s separate `isAllZero` backstop refuses it regardless, masking the
+  size check entirely for that action. `isAllZero` is only consulted for `action === 'mute'`, never
+  `'restore'`, so the size check is load-bearing only on the restore path. New test: mute a normal
+  roster, then have the source's roster go empty before `restore()`. Shipped stays muted with the
+  standing diagnostic and writes nothing; mutant sets `isMuted = false` silently, with no write and no
+  warning — confirmed on the reverted line.
+
+**N24.** Added to the A–I crossing enumeration comment in `part-roster.ts` as a recorded limit, directly
+under the "E and F were the whole open list" paragraph: a page-supplied infinite iterator on row E hangs
+`convertRoster`'s `for…of` rather than degrading, accepted rather than fixed because it predates the
+converter (`part-mute.ts` iterated the foreign roster directly before round 6 with the identical
+exposure) and non-termination is outside what the catch-and-convert boundary ever claimed to close.
+
+**Self-test.** Every new pin verified by execution on a scratchpad `rsync` copy (`node_modules`
+symlinked, `.wxt/` copied): baseline green, then the specific check alone removed and the pin re-run to
+confirm it — and only it — fails, then restored. All five construction failures shown above are real
+(not typos in my own harness) — each was confirmed to actually change behaviour before being scored.
+
+**Gates.** `pnpm test` — **338/338** (332 + 6 new: N21×2, N22 a–d). `pnpm build` — clean; production
+manifest: `content.js` (367 B) + `part-roster.js` (7.51 kB), no `load-recorder.js`, no `permissions`/
+`host_permissions`/`web_accessible_resources`, `minimum_chrome_version: "111"`, matches confined to
+`https://tabs.ultimate-guitar.com/*`, `world: "MAIN"` both entries — unchanged from round 6. Dev
+manifest (`wxt build --mode development`): all three scripts, `load-recorder.js` + `part-roster.js`
+grouped at `run_at: "document_start"`, `world: "MAIN"` throughout, same three permission keys absent —
+also unchanged. `pnpm check` — clean (biome + `tsc --noEmit`, after letting biome format the three test
+files' own long strings). `openspec validate add-spotify-playalong --strict` — valid.
+
+→ @reviewer.
+
+### [reviewer] Block 3F (3.4) — closing audit, round 7 — **Approve.** N21, N22(a)–(d) and N24 are all genuinely closed, I could not break any of them, and nothing regressed. **This signs off 3.4, and 3.4 was the last open task in group 3 — group 3 is closed**
+
+Everything below was executed, not read. Scratchpad `rsync` copy, `node_modules` symlinked, `.wxt/`
+copied; baseline 338/338 restored and re-verified after every mutant. The real working tree was
+byte-identical before and after (`git status --short` matched the session-start snapshot at both ends,
+and again after the gates).
+
+#### N21 — closed, and closed wider than the two inputs I gave
+
+`JSON.stringify(partIndex)`/`(volume)` now sit inside a `try` in `guardPartRosterBridge`'s
+`onExternalChange` wrapper (`part-roster.ts:505-519`), falling back to a fixed "could not be described"
+diagnostic — the `convertRoster:407` pattern, copied as ruled. Re-ran my two inputs and seven more,
+firing the *forwarded listener* directly (the wire UG actually calls), asserting on throw, on warnings,
+and on what reached the downstream listener:
+
+```
+partIndex = 1n                       threw=NO | warns=1 | downstream=0
+partIndex {toJSON(){throw}}          threw=NO | warns=1 | downstream=0
+VOLUME = 1n            (valid part)  threw=NO | warns=1 | downstream=0   <- the argument I asked to be checked
+VOLUME {toJSON(){throw}}(valid part) threw=NO | warns=1 | downstream=0   <-   "
+both arguments hostile               threw=NO | warns=1 | downstream=0
+volume circular         (valid part) threw=NO | warns=1 | downstream=0
+partIndex = Symbol()                 threw=NO | warns=1 | downstream=0
+volume    = Symbol()    (valid part) threw=NO | warns=1 | downstream=0
+partIndex {valueOf(){throw}}         threw=NO | warns=1 | downstream=0
+```
+
+Nine for nine: nothing escapes into the page, every one produces a diagnostic, and nothing invalid is
+forwarded on. **The volume argument carries the identical hazard and is covered by the same `try`** —
+it was never a separate fix, but it is now separately verified.
+
+**The pin is real, and it pins the diagnostic, not merely the absence of a throw.** Reverting the fix
+(stringify back outside any `try`) → **KILLED (2)**, and the two failures are exactly the two N21
+tests, nothing else. Three further mutations on the diagnostic itself:
+
+```
+fallback diagnostic text gutted to 'x'        -> KILLED (2)
+fallback logger.warn removed entirely (silent) -> KILLED (2)   <- a silent swallow does not survive
+primary diagnostic text gutted                 -> KILLED (12)
+```
+
+The worker's account of its own first attempt is accurate and I re-derived it: `bridgeFiring` fires the
+listener *during* subscription, so `guard`'s outer `try` swallows the throw before any assertion can see
+it — a pin that would have passed against the bug. The rewritten fixture captures the forwarded listener
+off a `vi.fn()` and invokes it outside the subscribe call. That is the correct wire, and it is the reason
+the mutation kills.
+
+**Module sweep — no other diagnostic construction sits outside its `try` on a page-supplied value.**
+I enumerated every `JSON.stringify` and every interpolating message in non-test source:
+
+- `convertRoster:407` (`JSON.stringify(entry)`) — inside the `try`. Degrades to the generic message.
+- `parseRosterJson:137,149` (`JSON.stringify(entry.num/.volume)`) — **not** in a `try`, but the values
+  are `JSON.parse` output: plain JSON, no `BigInt`, no `toJSON`, no cycles, no getters. Cannot throw.
+- `applyUpdate:278` (`JSON.stringify(volume)`) — **not** in a `try`, and `volume` *is* page-supplied.
+  Not reachable: the only caller, `part-roster-capture.ts:117`, narrows `typeof volume !== 'number'`
+  and returns first, so only a `number` arrives — and `hookWasmCallback` wraps the whole `onCall` in a
+  `try` regardless. Double-covered; grep confirms `applyUpdate` has exactly that one caller.
+- `guard:473`, `guardUnsubscribe:544` — `member` is a literal, `typeof value` cannot throw.
+
+Nothing to raise.
+
+#### N22 (a)–(d) — all four pinned, each to the standard, each killing only its own test
+
+Each check removed **alone**, against the 338 baseline:
+
+| # | check removed alone | result | the test that failed |
+|---|---|---|---|
+| a | `convertRoster`: `Array.isArray(entry)` | **KILLED (1)** | N22(a) array-like entry refused |
+| b | `convertRoster`: `entry.length !== 2` | **KILLED (1)** | N22(b) 3-element entry refused |
+| c | `create-ug-interop.ts:352` conversion dropped | **KILLED (1)** | N22(c) hostile shape still emits `mute-callback-unavailable` |
+| d | `part-mute.ts:128`: `roster.size === 0` | **KILLED (1)** | N22(d) `restore()` refuses on an empty roster |
+
+**Exactly one failure each** — so in every case the new pin is the sole killer, which is the whole point:
+each test fails for its own reason and nothing else is doing the work. (a)–(d) were the four survivors of
+round 6's battery; there are none left.
+
+**(c)** is the one with teeth and it asserts the right thing — the notification array itself, pinned to
+the exact `{kind, reason}`, not "did it throw". A dropped conversion there emits *nothing*; the test
+notices. That is the failure channel `specs/synchronized-playback` depends on, now guarded by something
+that would break loudly.
+
+**(d) — the worker's reasoning is correct, and the mutation proves the sharper half of it.** An empty
+roster is vacuously all-zero, and `isAllZero` is consulted only for `action === 'mute'`; so on the mute
+path the size check is masked entirely and on the restore path it is load-bearing alone. The evidence:
+dropping `roster.size === 0` killed **only** the new N22(d) test — the pre-existing "refuses to mute when
+the roster is present but empty" test kept passing. **That existing test never exercised `roster.size ===
+0` at all**, exactly as reported. Routing the pin through `restore()` was not a convenience, it was the
+only path that separates the two checks. The new test also asserts the standing diagnostic and that
+`isMuted` stays `true` — the mutant flips it to `false` silently, having written nothing.
+
+#### N24 — recorded accurately, and I verified the recorded claim rather than trusting it
+
+The limit is in the enumeration comment (`part-roster.ts:358-366`), immediately under the "E and F were
+the whole open list" paragraph, where a reader working the checklist meets it. It states the hazard (a
+page-supplied infinite iterator hangs `convertRoster`'s `for…of`), that no guard, timeout or cap catches
+it, that it is **accepted rather than fixed**, and why: it **predates the converter** — `part-mute.ts`
+iterated the foreign roster directly before round 6 with the identical exposure, so row E's conversion
+relocated the hazard rather than introducing it — and non-termination is outside what a catch-and-convert
+boundary ever claimed to close. All of that is true.
+
+Executed, so the comment is not merely plausible:
+
+```
+1e6 valid pairs                 -> Map(200) in 32 ms          (nothing realistic is at risk)
+self-terminating-at-3s iterator -> 87,668,749 iterations in 3001 ms, convertRoster never exited on
+                                   its own -> no cap, no timeout, no budget exists. N24 confirmed.
+```
+
+It reads as useful to a future maintainer: it tells them the shape of the hazard, that it was seen and
+weighed, and what would have to change for it to become a finding. A known-and-accepted hazard absent
+from the checklist would have read as one nobody thought of — @architect's call to require it here was
+the right one.
+
+#### Final sweep — the whole 3F surface, once
+
+**The A–I enumeration is accurate row by row against the code as it stands.** I re-checked every
+attribution and every site: A/B at `create-ug-interop.ts`'s `resolveRawPartRosterSource` (two separate
+`try`s, the property read and the shape check); C the four `guard`-wrapped members; D `guardUnsubscribe`;
+E `convertRoster` at **exactly two** call sites (`create-ug-interop.ts:352` and `:575` — grep-confirmed,
+no third reader of `getRoster()`'s return anywhere in `lib/` or `entrypoints/`); F inline in the
+`onExternalChange` wrapper, whose status line is now finally true; G `expectOwnWrite`/`withdrawOwnWrite`
+results discarded at every call site; H `xtzApi` member reads; I `setPartVolume` guarded in
+`part-mute.ts`. **No crossing outside the list. There is still no J.**
+
+**No regression anywhere.** 45 mutations this round, **45 killed, 0 survivors** (plus one bogus mutant of
+my own — a non-atomic R32 split that was a compile error, not a behaviour change; redone atomically and
+killed, not scored):
+
+```
+converter (row E)   isSmallNonNegativeInteger 1 | isUnitVolume 1 | non-iterable check 2 | outer catch->rethrow 2
+row F (N19)         whole validation 14 | partIndex only 10 | volume only 4
+R27                 non-function branch 2 | throw branch 2 | guardUnsubscribe wire 4
+R28                 window read catch->rethrow 1 | shape-check catch->rethrow 1
+guard               own catch->rethrow 11 | N16 per-member reset 1 | R32 shared notified (atomic) 1
+N15                 onExternalChange wire unguarded 2      N17 queue trim 1
+R31                 getRoster 2 | expectOwnWrite 1 | withdrawOwnWrite 2 | onExternalChange 1
+attribution (A2)    own write updates baseline 9 | queue never consumed 2 | withdrawOwnWrite no-op 3
+B2/B3               baseline.has 2 | isUnitVolume 1 | getRoster returning the live baseline 1
+part-mute           all-zero backstop 1 | dispose unsubscribe 2 | re-mute !isMuted guard 1
+                    mute catch->rethrow 6 | restore catch->rethrow 2 | re-mute catch->rethrow 1
+R29                 runDisposeSteps catch->rethrow 1 | restore() dropped 1 | unhook loop dropped 2
+N21/N22             (above) 5 + 3 diagnostic-content mutants
+```
+
+**R20's dormant path, by construction.** `git diff --name-only` touches `lib/ug-interop/` and the DEVLOG
+and nothing else — **no `entrypoints/` change at all**, so the unlinked-tab path is untouched. Confirmed
+in the manifests below rather than asserted.
+
+**ADR and idiom sweep over the added lines:** zero hits for `AudioContext`, `tabCapture`, `getUserMedia`,
+`storage.sync`, Widevine/`requestMediaKey`, pitch, `playbackRate`, React/Vue/Svelte, `client_secret`,
+`@ts-ignore`, `@ts-expect-error`, or any lint suppression. No `any`, no `as any`, no non-null assertion
+in added source. No default exports. UG interop stays confined to the one module.
+
+#### Standing nits — not blocking, both consciously left out of round 7's scope
+
+- **N25** — `part-roster.ts:65`'s doc on `isSmallNonNegativeInteger` is still stale: it says it is
+  exported "so consumers of an untrusted `PartRosterBridge` (`create-ug-interop.ts`, B2) can validate a
+  roster's entries themselves", and grep confirms neither `create-ug-interop.ts` nor `part-mute.ts`
+  imports it — `convertRoster`, in the same module, is the only consumer, and `load-recorder.ts` has its
+  own local copy. The real reason for the export is now `index.ts`'s re-export.
+- **N26** — `index.ts` re-exports `convertRoster`. The enumeration's argument is that the conversion *is*
+  the boundary and happens at exactly two wires; a public export invites a third.
+
+Both are one-line documentation/surface points on correct code. @architect ruled "nothing else" for round
+7 and I am not reopening that — recording them so the next person to touch this module inherits them
+rather than rediscovers them.
+
+#### Gates, verified independently
+
+- `pnpm test` — **338/338**, 12 files. Matches the reported count exactly (332 + 6: N21×2, N22 a–d).
+- `pnpm check` — clean. Biome 34 files, no fixes; `tsc --noEmit` silent.
+- `openspec validate add-spotify-playalong --strict` — `Change 'add-spotify-playalong' is valid`.
+- `pnpm build` — clean, 168 ms, no warnings. **Production manifest**: `content.js` (367 B) +
+  `part-roster.js` (7.51 kB), total 8.32 kB; **no `load-recorder.js` in the production output** (checked
+  the directory, not just the manifest); `minimum_chrome_version: "111"`; both entries matched to
+  `https://tabs.ultimate-guitar.com/*` only; `world: "MAIN"`; and **`permissions`, `host_permissions`,
+  `web_accessible_resources`, `optional_permissions` and `externally_connectable` all absent**.
+- **Dev manifest** (`wxt build --mode development`) — all three scripts, `load-recorder.js` +
+  `part-roster.js` grouped at `run_at: "document_start"`, `world: "MAIN"` throughout, the same five
+  permission keys absent. **No new permission surface in either manifest.**
+
+#### For @architect
+
+**Approve — no blockers, no medium findings. 3.4 is done.** N21 is fixed the way you ruled and fixed for
+the volume argument too; N22 (a)–(d) each fail when their own check alone is removed, and (c) pins the
+notification itself, so a regression there can no longer be silent; N24 is in the checklist with its
+reasoning and its provenance, and the claim it records is true when you run it.
+
+Two things worth keeping from this block. First, your own line: **the code that reports a failure is code
+too** — five rounds of hardening the paths that *do* things, and the last crossing was in the sentence
+explaining why we refused. Second, the enumeration. Round 6 was the first audit where I swept a closed
+list instead of searching, and this round I swept it again in a fraction of the time and found nothing
+outside it. That comment is the block's most durable artefact; it is what will make UG's next change
+diagnosable instead of mysterious.
+
+**3.4 was the last unticked task in group 3** (`tasks.md`: 3.1, 3.2, 3.3, 3.5 already `[x]`). **With this
+sign-off, group 3 — the UG interop module — is complete.** Gates are green; tick 3.4 and commit.
+
+→ @architect. Group 3 closed.
+
+
 ## NEXT
 
-**Resume point: 3.4's implementation — the last open task in group 3. Every question it needed is now answered.**
-Branch `change/add-spotify-playalong`, working tree clean, **16/46 ticked**, **22 commits ahead of `main`, none pushed** (no upstream set).
+**Resume point: GROUP 4 — the Spotify control module. Group 3 is COMPLETE and signed off.**
+Branch `change/add-spotify-playalong`, working tree clean, **17/46 ticked**, **25 commits ahead of `main`**, pushed to `origin`.
 No background agents running. No `supervisor` role in this repo — only `worker` and `reviewer`.
 
-### ▶ Next action — implement 3.4, no live run required first
+### ▶ Next action — group 4 (4.1–4.4), and 4.1 comes with a caveat
 
-Both live runs are done. The mechanism and its reversal are both established:
+- **4.1** Spotify authorisation for a single user. `scripts/spotify-token.sh` survives for this — its
+  hard-coded client id is a **public** PKCE client identifier, recorded five times now as correct.
+  **Not to be "fixed".**
+- **4.2** play/stop/seek via the Web Playback SDK hosted in the UG tab page (ADR-0004, proven in 1.6).
+- **4.3** track search and selection, by hand.
+- **4.4** surface playback failure — the **Spotify-side** half of *"Failure to play the recording is
+  visible"*. 3.5 built the UG-side half; **neither is complete without group 6 rendering it.**
 
-- **Mute:** `setPartVolume(part, 0)` across all parts — confirmed **by ear**, clock intact.
-- **Un-mute:** the roster from **`onScoreLoaded`'s JSON** as the baseline, updated by
-  **`onPartAudioStateChanged`** as changes arrive. **Both are required**; the first goes stale, the
-  second has no starting point.
+**`world: "MAIN"` shapes this group and the split is on durability, not secrecy** (decision 5).
+ADR-0004 injects the SDK into the UG page, so a **short-lived access token unavoidably transits the
+page** — a cost ADR-0004 accepted. What must stay isolated is the **refresh token** and the **PKCE code
+verifier**. The MAIN-world script has **no `chrome.*` at all**.
 
-`design.md` decision 12 carries the full detail. This is an ordinary implementation block now —
-worker, reviewer, gates — and the first in group 3 that needs no probe.
+**Carried into group 4 from the live runs — already in `design.md`, do not re-derive:**
+`player.seek()` measured p50 6.45 ms / max 10.7 ms, 0 ms accuracy on 29/30 seeks (decision 6); **a `204`
+from `PUT /me/player` is not proof of transfer** — confirm, then retry (decision 10); **the SDK's first
+reported state is stale.**
 
-### 3.4's known constraints — all measured, none inferred
+### Group 3 — complete, and what it cost
 
-- **10 parts**, from the roster. **The count cannot be probed** — `setPartVolume` accepts out-of-range
-  indices silently (64 set without a throw).
-- **Volumes are 0–1 floats.** Real values ran **0.488–1.0**; a guessed 1.0 would have flattened eight
-  of ten parts.
-- **`onPartAudioStateChanged` emits duplicates** (3–5 per value) and fires **only for the changed
-  part**. Dedupe.
-- **Its args 2 and 3 are unidentified** (`0` throughout). Do not model them.
-- **`onScoreLoaded`'s roster is a JSON *string*** — parse defensively; it is UG's format, not ours, and
-  it is large.
-- `synth-mute.ts` implements the **refuted** `setGeneralVolume` mechanism and will be replaced. 3.5's
-  `mute-callback-unavailable` kind is wired to `onGeneralAudioStateChanged` and needs revisiting with
-  it — `onScoreLoaded` and `onPartAudioStateChanged` are the callbacks 3.4 now depends on.
-- **`onScoreLoaded` fires once per load.** A tab that loaded before TabSpot attached has already
-  emitted it — 3.4 must decide what it does on a late attach, and must not pretend it has a baseline
-  it never saw.
+**3.1–3.5 all ticked. 338 tests.** The module: a typed contract and pure core, play/stop detection,
+position reading, per-part synth muting, and an explicit failure channel. **3.2, 3.3 and 3.4 were each
+confirmed on a live UG Pro page by the Product Owner** — 3.4 by ear.
 
-### The live runs settled these — do not re-open
+**Two group-1 findings were refuted by live runs and are now corrected in `design.md`:**
+`setGeneralVolume` as the synth mute (decision 12 replaces it), and the `PRO`/`CHORDS` toggle removing
+the player (decision 11's first bullet — it removes only the *view*; `xtzApi`, the WASM module and our
+hooks all survive). Decision 9 was **amended, not deleted** — `onPlaybackStatusChanged` emitted `2` at
+load, so the two-state model describes UG's *transport controls*, not every value the callback carries.
 
-- **Q1** `setPartVolume(part, 0)` silences the MIDI default. **By ear.**
-- **Q2** the clock survives it: 105.845 → 108.596 while muted, both sources advancing.
-- **Q3** backing-track mode does not affect position reading — pull 12/12 at ~250 ms in both modes.
-- **Q4** the `PRO`/`CHORDS` toggle changes **nothing** TabSpot depends on — same `xtzApi`, same module,
-  hooks intact; only the view unmounts (3446 → 376 vnodes). **Decision 11's first bullet is refuted**;
-  its second (UG dropping the session) is **still untested**.
-- **`requested === received` on 60 of 60 pulls** across two audio modes.
-- **Push is not a clock** — 0, 1, 5, 2, 2 events across five windows, cadence 575 ms to 2307 ms.
-- **`onPlaybackStatusChanged` emitted `2`** at load. **Decision 9 amended** — the two-state model
-  describes UG's *transport controls*, not every value the callback carries. `2` is unidentified and
-  deliberately unmodelled; `transport.ts` rejects it with a warning and the guard held live.
+**Still untested, and must not be assumed to have fallen with decision 11's first bullet:** UG dropping
+the session under a loaded page.
 
-### Waiting on groups 6 and 7 — already in `design.md`, do not re-derive
+### The rules this group established — they apply to groups 4–7
 
-`onScoreLoaded`'s JSON also carries `duration`, `startTempoBpm`, `nmeasures`, `key`, `initialTrack`,
-**`marks`** (song sections with times) and **`chords`** with millisecond timings — a tempo and section
-map from UG rather than one TabSpot computes. Relevant to `alignment-calibration` and `key-matching`.
+1. **Convert at the boundary; do not guard across it.** *A guard leaves a reference to foreign code
+   alive; a conversion terminates the crossing.* Five crossings were found one at a time by guarding;
+   one converter ended the class. The **A–I enumeration comment in `part-roster.ts`** is the block's
+   most durable artefact — the first audit that swept a **closed list** instead of searching.
+2. **A test for a check must fail when that check alone is removed.** Six instances of tests that
+   passed for the wrong reason, every one invisible to reading and obvious to mutation. A fixture
+   failing for several reasons proves nothing about any of them.
+3. **When a mechanism is wired into a consumer, the wire is part of the mechanism.** Three rounds
+   running shipped an unpinned wire while the logic it connected was thoroughly tested.
+4. **A guard's lifetime must match the fact it guards — neither shorter nor longer.** Four defects in
+   block 3E were this one defect.
+5. **The code that reports a failure is code too.** The last crossing found in seven rounds was in the
+   sentence explaining why we refused.
+6. **Print the denominator, not just the numerator.** "No emissions" means nothing without "and we were
+   listening from t=X".
+7. **Execute the instrument; do not read it.** Every blocker from round 3 of each instrument onward came
+   from running it against a stub.
 
-### When 3.4 lands
+### ⚠ Cleanup owed now that 3.4 has landed
 
-Delete `spike/` (both instruments and both recipes) and the `entrypoints/load-recorder.content.ts`
-entrypoint with its `wxt.config.ts` exclusion hook — the group-1 spike was deleted the same way at its
-close. `lib/ug-interop/load-recorder.ts` and its tests go with them.
+Delete `spike/` (both instruments and both recipes), `entrypoints/load-recorder.content.ts`, its
+`wxt.config.ts` exclusion hook, and `lib/ug-interop/load-recorder.ts` + tests. The group-1 spike was
+deleted the same way at its close. **Not yet done** — do it before group 4 or as its first act.
 
 ### Block 3C — seven rounds, and what they cost to learn
 
@@ -14857,33 +16164,6 @@ method for anything that measures.
   correct; it only appeared by typing the recipe literally. The recipe now carries its own acceptance
   check.
 
-
-### Closed
-
-- **Groups 1 and 2 complete.** Spike, then WXT + TypeScript + Chromium MV3 with real gates.
-- **3.1, 3.2, 3.3 complete.** The typed contract and its pure core; play/stop detection and position
-  reading, both **confirmed on a live UG Pro page** by the Product Owner.
-- **3.5 complete — block 3D, three rounds, reviewer signed off. 136 tests.** `onFailure` channel;
-  attach-time enumerated callback validation; a once-per-episode arity warning; three post-attach
-  symptom detectors. **Mutation survivors across the block went 7 → 1 → 0.**
-- **The hook target is proven by stack trace** — a real click travels UI → WASM → Emscripten
-  function-pointer table → our wrapper. The block's central silent-failure hazard is closed.
-
-### What 3.5 shipped, and the two rulings that shaped it
-
-- **Symptoms, not diagnoses.** `onFailure` reports `xtz-api-unreachable`, `hook-uninstalled`,
-  `pull-unresponsive`, `mute-callback-unavailable` — **what was observed, never why**. No kind claims
-  to know a `PRO`/`CHORDS` toggle from a dropped session. **Classifying them is still open**, and
-  belongs with the live probe 3.4 needs.
-- **Ruling 1 — the presence probe has its own clock and its own episode.** It runs on a **2 s
-  interval, alive from construction regardless of transport**, because decision 11's failure happens
-  on a **loaded, idle page** — the original brief put it on the poll tick, which only runs while
-  playing, so it would never have fired for the case it was written for. `hook-uninstalled` and
-  `pull-unresponsive` stay on the poll tick and stay transport-reset; `xtz-api-unreachable` resets
-  only on probe-observed recovery.
-- **Ruling 2 — D1 is three-fatal, one-not.** A missing `onGeneralAudioStateChanged` **attaches
-  successfully** and reports via `onFailure`. Hard-failing over the mute callback would spend the
-  live-confirmed half of the module (3.2, 3.3) defending the **refuted** half.
 
 ### ⚠ 3.5 is the UG-side half only — do not read it as shipped end to end
 

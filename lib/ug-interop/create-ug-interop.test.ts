@@ -772,6 +772,150 @@ describe('createUgInterop', () => {
       expect(page.setPartVolume).not.toHaveBeenCalled();
     });
 
+    it('treats a bridge missing only withdrawOwnWrite as absent (R25) — a shape check that forgot one member is not a shape check', () => {
+      const page = fakePage();
+      vi.stubGlobal('window', {
+        __tabspotPartRoster: {
+          getRoster: () => new Map([[0, 1.0]]),
+          expectOwnWrite: () => {},
+          onExternalChange: () => () => {},
+        },
+      });
+      const position = fakeScheduler();
+      const presence = fakeScheduler();
+      const logger = fakeLogger();
+
+      const result = createUgInterop(page.document, {
+        scheduler: position.scheduler,
+        presenceScheduler: presence.scheduler,
+        logger,
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      result.interop.setSynthMuted(true);
+
+      expect(page.setPartVolume).not.toHaveBeenCalled();
+      expect(
+        logger.warnings.some((w) => w.includes('not a valid PartRosterBridge')),
+      ).toBe(true);
+    });
+
+    it('R26: a bridge whose withdrawOwnWrite throws does not abort mute() mid-mix — every part is still attempted', () => {
+      const page = fakePage();
+      page.setPartVolume.mockImplementation(() => {
+        throw new Error('engine boom');
+      });
+      const hostileBridge: PartRosterBridge = {
+        getRoster: () =>
+          new Map([
+            [0, 1.0],
+            [1, 0.8],
+          ]),
+        expectOwnWrite: () => {},
+        withdrawOwnWrite: () => {
+          throw new Error('hostile withdrawOwnWrite');
+        },
+        onExternalChange: () => () => {},
+      };
+      const logger = fakeLogger();
+      const { result } = setupInterop(page, {
+        partRosterSource: hostileBridge,
+        logger,
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      expect(() => result.interop.setSynthMuted(true)).not.toThrow();
+
+      // Both parts were attempted — a mid-mix abort (the pre-fix behaviour) would stop after part 0.
+      expect(page.setPartVolume).toHaveBeenCalledWith(0, 0);
+      expect(page.setPartVolume).toHaveBeenCalledWith(1, 0);
+      expect(
+        logger.warnings.some(
+          (w) => w.includes('withdrawOwnWrite') && w.includes('threw'),
+        ),
+      ).toBe(true);
+    });
+
+    it('R26: a bridge whose onExternalChange throws at construction does not make attach() fatal', () => {
+      const page = fakePage();
+      const hostileBridge: PartRosterBridge = {
+        getRoster: () => new Map([[0, 1.0]]),
+        expectOwnWrite: () => {},
+        withdrawOwnWrite: () => {},
+        onExternalChange: () => {
+          throw new Error('hostile onExternalChange');
+        },
+      };
+      const logger = fakeLogger();
+
+      const { result } = setupInterop(page, {
+        partRosterSource: hostileBridge,
+        logger,
+      });
+
+      // A throwing onExternalChange must not take transport/position/seek down with it — B2's rule
+      // ("a present-but-malformed value is treated exactly like an absent one") applied to behaviour.
+      expect(result.ok).toBe(true);
+      expect(
+        logger.warnings.some(
+          (w) => w.includes('onExternalChange') && w.includes('threw'),
+        ),
+      ).toBe(true);
+    });
+
+    it('R26: a bridge whose getRoster throws does not stop it from being wired — muting is unavailable, reported, and nothing else breaks', () => {
+      const page = fakePage();
+      const hostileBridge: PartRosterBridge = {
+        getRoster: () => {
+          throw new Error('hostile getRoster');
+        },
+        expectOwnWrite: () => {},
+        withdrawOwnWrite: () => {},
+        onExternalChange: () => () => {},
+      };
+      const logger = fakeLogger();
+      const { result } = setupInterop(page, {
+        partRosterSource: hostileBridge,
+        logger,
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      expect(() => result.interop.setSynthMuted(true)).not.toThrow();
+
+      expect(page.setPartVolume).not.toHaveBeenCalled();
+      expect(
+        logger.warnings.some(
+          (w) => w.includes('getRoster') && w.includes('threw'),
+        ),
+      ).toBe(true);
+    });
+
+    it('R25: wires withdrawOwnWrite through to the part-roster bridge, end to end — a no-op wire would leave the withdrawn value misattributed', () => {
+      // R25 (block 3F round 3): the sibling wires (expectOwnWrite, onExternalChange) are pinned, but
+      // `withdrawOwnWrite: (part, volume) => partRosterSource?.withdrawOwnWrite(part, volume)` was
+      // not — no-op'ing it left every other test green while disconnecting R24 from the real interop.
+      const { bridge, tracker } = fakePartRosterBridge(DEFAULT_ROSTER_SEED);
+      const page = fakePage();
+      let throwOnce = true;
+      page.setPartVolume.mockImplementation(() => {
+        if (throwOnce) {
+          throwOnce = false;
+          throw new Error('engine boom');
+        }
+      });
+      const { result } = setupInterop(page, { partRosterSource: bridge });
+      if (!result.ok) throw new Error(result.reason);
+
+      result.interop.setSynthMuted(true); // expectOwnWrite(0, 0) queued, setPartVolume(0, 0) throws
+
+      // A genuine engine emission for the exact value (0) the failed write attempted. Without the
+      // withdrawal reaching the real tracker through create-ug-interop's wire, this is indistinguishable
+      // from the (never-sent) echo and gets swallowed — the baseline would stay at 1.0 instead.
+      tracker.applyUpdate(0, 0);
+
+      expect(tracker.getRoster()?.get(0)).toBe(0);
+    });
+
     it('a getRoster() that throws does not stop the presence loop — xtz-api-unreachable detection keeps running', () => {
       const page = fakePage();
       const throwingBridge: PartRosterBridge = {
@@ -800,6 +944,315 @@ describe('createUgInterop', () => {
           (f) => (f as { kind: string }).kind === 'xtz-api-unreachable',
         ),
       ).toBe(true);
+    });
+
+    it('R28: window.__tabspotPartRoster being a throwing getter does not make createUgInterop attach-fatal', () => {
+      const page = fakePage();
+      vi.stubGlobal('window', {
+        get __tabspotPartRoster(): unknown {
+          throw new Error('window access boom');
+        },
+      });
+      const logger = fakeLogger();
+
+      const result = createUgInterop(page.document, {
+        scheduler: fakeScheduler().scheduler,
+        presenceScheduler: fakeScheduler().scheduler,
+        logger,
+      });
+
+      expect(result.ok).toBe(true);
+      expect(
+        logger.warnings.some(
+          (w) => w.includes('__tabspotPartRoster') && w.includes('read'),
+        ),
+      ).toBe(true);
+    });
+
+    it("R28: a member throwing during isPartRosterBridge's shape check does not make createUgInterop attach-fatal", () => {
+      const page = fakePage();
+      vi.stubGlobal('window', {
+        __tabspotPartRoster: {
+          get getRoster(): unknown {
+            throw new Error('access boom');
+          },
+          expectOwnWrite: () => {},
+          withdrawOwnWrite: () => {},
+          onExternalChange: () => () => {},
+        },
+      });
+      const logger = fakeLogger();
+
+      const result = createUgInterop(page.document, {
+        scheduler: fakeScheduler().scheduler,
+        presenceScheduler: fakeScheduler().scheduler,
+        logger,
+      });
+
+      expect(result.ok).toBe(true);
+      expect(
+        logger.warnings.some(
+          (w) => w.includes('__tabspotPartRoster') && w.includes('validated'),
+        ),
+      ).toBe(true);
+    });
+  });
+
+  describe("R30 — round 6: getRoster()'s return is converted, not merely guarded, before setSynthMuted acts on it", () => {
+    function hostileGetRosterBridge(returnValue: unknown): PartRosterBridge {
+      return {
+        getRoster: () =>
+          returnValue as ReturnType<PartRosterBridge['getRoster']>,
+        expectOwnWrite: () => {},
+        withdrawOwnWrite: () => {},
+        onExternalChange: () => () => {},
+      };
+    }
+
+    it.each([
+      ['C1 non-iterable object', { size: 2 }],
+      ['C2 empty array', []],
+      ['C3 string', 'roster'],
+      ['C4 null', null],
+    ] as const)(
+      '%s: setSynthMuted(true) does not throw and writes nothing',
+      (_label, returnValue) => {
+        const page = fakePage();
+        const logger = fakeLogger();
+        const { result } = setupInterop(page, {
+          partRosterSource: hostileGetRosterBridge(returnValue),
+          logger,
+        });
+        if (!result.ok) throw new Error(result.reason);
+
+        expect(() => result.interop.setSynthMuted(true)).not.toThrow();
+
+        expect(page.setPartVolume).not.toHaveBeenCalled();
+        expect(logger.warnings.length).toBeGreaterThan(0);
+      },
+    );
+
+    it('C5 a Map with a throwing size getter: setSynthMuted(true) does not throw, and the mute proceeds — iteration never reads size', () => {
+      const page = fakePage();
+      const hostileRoster = new Map([[0, 1.0]]);
+      Object.defineProperty(hostileRoster, 'size', {
+        get(): number {
+          throw new Error('size boom');
+        },
+      });
+      const { result } = setupInterop(page, {
+        partRosterSource: hostileGetRosterBridge(hostileRoster),
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      expect(() => result.interop.setSynthMuted(true)).not.toThrow();
+
+      expect(page.setPartVolume).toHaveBeenCalledWith(0, 0);
+    });
+
+    it('C6 an object whose Symbol.iterator throws: setSynthMuted(true) does not throw', () => {
+      const page = fakePage();
+      const logger = fakeLogger();
+      const hostileRoster = {
+        [Symbol.iterator]() {
+          throw new Error('iter boom');
+        },
+      };
+      const { result } = setupInterop(page, {
+        partRosterSource: hostileGetRosterBridge(hostileRoster),
+        logger,
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      expect(() => result.interop.setSynthMuted(true)).not.toThrow();
+
+      expect(page.setPartVolume).not.toHaveBeenCalled();
+      expect(logger.warnings.length).toBeGreaterThan(0);
+    });
+
+    it('C7 an iterator yielding garbage entries: setSynthMuted(true) does not throw', () => {
+      const page = fakePage();
+      const logger = fakeLogger();
+      const hostileRoster = {
+        [Symbol.iterator]() {
+          let done = false;
+          return {
+            next: () => {
+              if (done) {
+                return { value: undefined, done: true };
+              }
+              done = true;
+              return { value: 'garbage', done: false };
+            },
+          };
+        },
+      };
+      const { result } = setupInterop(page, {
+        partRosterSource: hostileGetRosterBridge(hostileRoster),
+        logger,
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      expect(() => result.interop.setSynthMuted(true)).not.toThrow();
+
+      expect(page.setPartVolume).not.toHaveBeenCalled();
+      expect(logger.warnings.length).toBeGreaterThan(0);
+    });
+
+    it('C8 a real Map (control): setSynthMuted(true) mutes normally', () => {
+      const page = fakePage();
+      const { result } = setupInterop(page, {
+        partRosterSource: hostileGetRosterBridge(
+          new Map([
+            [0, 1.0],
+            [1, 0.8],
+          ]),
+        ),
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      expect(() => result.interop.setSynthMuted(true)).not.toThrow();
+
+      expect(page.setPartVolume).toHaveBeenCalledWith(0, 0);
+      expect(page.setPartVolume).toHaveBeenCalledWith(1, 0);
+    });
+
+    it('N22(c): checkMuteCallbackAvailability converts getRoster()\'s return too — a hostile shape must not read as "roster captured" and suppress mute-callback-unavailable', () => {
+      const page = fakePage();
+      const logger = fakeLogger();
+      const { result, presence } = setupInterop(page, {
+        partRosterSource: hostileGetRosterBridge({ size: 2 }),
+        logger,
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      const failures: unknown[] = [];
+      result.interop.onFailure((failure) => failures.push(failure));
+
+      presence.tick();
+
+      expect(failures).toEqual([
+        {
+          kind: 'mute-callback-unavailable',
+          reason:
+            'no part roster has been captured yet (onScoreLoaded not observed for this page load); muting is unavailable until it is',
+        },
+      ]);
+    });
+  });
+
+  describe('R27/R29 — round 5: the boundary covers what onExternalChange returns, and dispose() unhooks regardless', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('a bridge whose onExternalChange returns a throwing Unsubscribe does not make dispose() throw, and the unhook loop still runs', () => {
+      const page = fakePage();
+      const originalStatusCallback = page.wasmModule.onPlaybackStatusChanged;
+      const hostileBridge: PartRosterBridge = {
+        getRoster: () => new Map([[0, 1.0]]),
+        expectOwnWrite: () => {},
+        withdrawOwnWrite: () => {},
+        onExternalChange: () => () => {
+          throw new Error('unsub boom');
+        },
+      };
+      const logger = fakeLogger();
+      const { result } = setupInterop(page, {
+        partRosterSource: hostileBridge,
+        logger,
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      expect(() => result.interop.dispose()).not.toThrow();
+      // The unhook loop ran despite the throwing unsubscribe: UG's own original callback is back,
+      // not left as TabSpot's wrapper (this is exactly what round 4 measured as "hooks still
+      // installed after dispose: true").
+      expect(page.wasmModule.onPlaybackStatusChanged).toBe(
+        originalStatusCallback,
+      );
+    });
+
+    it('a bridge whose onExternalChange returns a non-function Unsubscribe does not throw when dispose() calls it', () => {
+      const page = fakePage();
+      const hostileBridge: PartRosterBridge = {
+        getRoster: () => new Map([[0, 1.0]]),
+        expectOwnWrite: () => {},
+        withdrawOwnWrite: () => {},
+        onExternalChange: () => 42 as unknown as () => void,
+      };
+      const { result } = setupInterop(page, {
+        partRosterSource: hostileBridge,
+      });
+      if (!result.ok) throw new Error(result.reason);
+
+      expect(() => result.interop.dispose()).not.toThrow();
+    });
+
+    it('R27: dispose() unhooks the WASM callbacks even when an earlier teardown step throws', () => {
+      const page = fakePage();
+      const position = fakeScheduler();
+      const presence = fakeScheduler();
+      const logger = fakeLogger();
+      const bridge = fakePartRosterBridge(DEFAULT_ROSTER_SEED).bridge;
+      const originalStatusCallback = page.wasmModule.onPlaybackStatusChanged;
+
+      const result = createUgInterop(page.document, {
+        scheduler: position.scheduler,
+        presenceScheduler: presence.scheduler,
+        logger,
+        partRosterSource: bridge,
+      });
+      if (!result.ok) throw new Error(result.reason);
+      page.fireTransport(0); // Play — starts positionPollLoop so stop() has a handle to clear
+      // Simulate an earlier dispose step throwing (round 5's general defence, not tied to any one
+      // cause): positionPollLoop.stop() -> scheduler.clearInterval() throws.
+      (
+        position.scheduler.clearInterval as ReturnType<typeof vi.fn>
+      ).mockImplementation(() => {
+        throw new Error('clearInterval boom');
+      });
+
+      expect(() => result.interop.dispose()).not.toThrow();
+
+      // The unhook loop ran anyway: UG's original callback is restored, not left as TabSpot's wrapper.
+      expect(page.wasmModule.onPlaybackStatusChanged).toBe(
+        originalStatusCallback,
+      );
+      expect(
+        logger.warnings.some(
+          (w) => w.includes('dispose()') && w.includes('threw'),
+        ),
+      ).toBe(true);
+    });
+
+    it('R29: dispose() unsubscribes muteController from onExternalChange — dropping muteController.dispose() would leave it subscribed', () => {
+      let subscriberCount = 0;
+      const countingBridge: PartRosterBridge = {
+        getRoster: () =>
+          new Map([
+            [0, 1.0],
+            [1, 0.8],
+          ]),
+        expectOwnWrite: () => {},
+        withdrawOwnWrite: () => {},
+        onExternalChange: () => {
+          subscriberCount += 1;
+          return () => {
+            subscriberCount -= 1;
+          };
+        },
+      };
+      const page = fakePage();
+      const { result } = setupInterop(page, {
+        partRosterSource: countingBridge,
+      });
+      if (!result.ok) throw new Error(result.reason);
+      expect(subscriberCount).toBe(1);
+
+      result.interop.dispose();
+
+      expect(subscriberCount).toBe(0);
     });
   });
 

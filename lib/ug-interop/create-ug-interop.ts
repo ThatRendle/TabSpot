@@ -5,7 +5,12 @@ import {
 import { findXtzApi } from './find-xtz-api.ts';
 import { consoleLogger, type Logger } from './logger.ts';
 import { createPartMuteController } from './part-mute.ts';
-import { isPartRosterBridge, type PartRosterBridge } from './part-roster.ts';
+import {
+  convertRoster,
+  guardPartRosterBridge,
+  isPartRosterBridge,
+  type PartRosterBridge,
+} from './part-roster.ts';
 import { createRewindWatcher, POLL_INTERVAL_MS } from './poll.ts';
 import { createPositionPollLoop, type PollScheduler } from './poll-loop.ts';
 import { decodeTransportSignal } from './transport.ts';
@@ -23,6 +28,21 @@ import {
   type WasmModule,
   type XtzCallbackName,
 } from './xtz-hooks.ts';
+
+/**
+ * Runs `steps` in order; a throw from any step is caught, logged, and does not skip the steps after
+ * it — round 5, R27: releasing UG (the unhook loop, always last) must not be reachable only when
+ * every earlier teardown step happened to succeed.
+ */
+function runDisposeSteps(steps: readonly (() => void)[], logger: Logger): void {
+  for (const step of steps) {
+    try {
+      step();
+    } catch (error) {
+      logger.warn('dispose() step threw; continuing teardown', error);
+    }
+  }
+}
 
 export type CreateUgInteropResult =
   | { readonly ok: true; readonly interop: UgInterop }
@@ -108,8 +128,32 @@ export interface CreateUgInteropOptions {
  * untrusted whatever wrote it — `declare global`'s typing does not survive that boundary at runtime.
  * A present-but-malformed value is treated exactly like an absent one, through the same
  * `mute-callback-unavailable` path, rather than being handed to `part-mute.ts` and acted on.
+ *
+ * R26 (block 3F round 4): shape validation is only half the boundary. Whatever bridge this resolves
+ * to — the explicit test override or the real global — is wrapped with `guardPartRosterBridge` before
+ * it is returned, so every caller downstream (`checkMuteCallbackAvailability`, `part-mute.ts` via the
+ * `PartMuteSource` wiring below) can call it plainly: a throw from any member is caught and reported
+ * at the boundary, never propagated to take a caller down with it.
  */
 function resolvePartRosterSource(
+  explicit: PartRosterBridge | undefined,
+  logger: Logger,
+): PartRosterBridge | undefined {
+  const bridge = resolveRawPartRosterSource(explicit, logger);
+  return bridge === undefined
+    ? undefined
+    : guardPartRosterBridge(bridge, logger);
+}
+
+/**
+ * R28 (round 5): resolution reads the untrusted `window` global twice before a bridge object ever
+ * reaches `guardPartRosterBridge` — the property read itself, and the member reads
+ * `isPartRosterBridge`'s shape check performs — and both are crossings in their own right (a hostile
+ * `window.__tabspotPartRoster` getter, or a hostile member getter on the candidate object, throws
+ * outside any `try` round 4 installed). Both are guarded here, at the earliest point each crossing
+ * happens, using the same catch-log-safe-default shape `guardPartRosterBridge`'s own `guard` uses.
+ */
+function resolveRawPartRosterSource(
   explicit: PartRosterBridge | undefined,
   logger: Logger,
 ): PartRosterBridge | undefined {
@@ -119,17 +163,36 @@ function resolvePartRosterSource(
   if (typeof window === 'undefined') {
     return undefined;
   }
-  const bridge = window.__tabspotPartRoster;
+  let bridge: unknown;
+  try {
+    bridge = window.__tabspotPartRoster;
+  } catch (error) {
+    logger.warn(
+      'window.__tabspotPartRoster could not be read; treating the bridge as absent rather than letting the read take attach() down with it',
+      error,
+    );
+    return undefined;
+  }
   if (bridge === undefined) {
     return undefined;
   }
-  if (!isPartRosterBridge(bridge)) {
+  let isValid: boolean;
+  try {
+    isValid = isPartRosterBridge(bridge);
+  } catch (error) {
+    logger.warn(
+      'window.__tabspotPartRoster could not be validated — a member read threw during the shape check; treating the bridge as absent rather than letting the read take attach() down with it',
+      error,
+    );
+    return undefined;
+  }
+  if (!isValid) {
     logger.warn(
       'window.__tabspotPartRoster is present but not a valid PartRosterBridge (missing getRoster/expectOwnWrite/withdrawOwnWrite/onExternalChange); treating it as absent rather than acting on it',
     );
     return undefined;
   }
-  return bridge;
+  return bridge as PartRosterBridge;
 }
 
 export function createUgInterop(
@@ -275,22 +338,18 @@ export function createUgInterop(
    * deleting the reset left 233/233 green. Warns once, ever, for a condition that can only ever
    * resolve one way.
    *
-   * Guarded like `checkXtzApiReachable` (B2): a `getRoster()` that throws — a malformed bridge whose
-   * shape passed `isPartRosterBridge` but whose implementation does not behave — must not take the
-   * presence loop down with it, which is what `poll-loop.ts`'s "an onTick that throws stops the loop"
-   * would otherwise do to `xtz-api-unreachable` detection as well, since both checks share this tick.
+   * `partRosterSource` is already `guardPartRosterBridge`-wrapped (R26): a `getRoster()` that throws —
+   * a malformed bridge whose shape passed `isPartRosterBridge` but whose implementation does not
+   * behave — is caught at the boundary and reported there, so it reaches here as `undefined`, never as
+   * a throw that could take the presence loop down with it (`poll-loop.ts`'s "an onTick that throws
+   * stops the loop" would otherwise do that to `xtz-api-unreachable` detection too, since both checks
+   * share this tick).
    */
   function checkMuteCallbackAvailability(): void {
-    let roster: ReadonlyMap<number, number> | undefined;
-    try {
-      roster = partRosterSource?.getRoster();
-    } catch (error) {
-      logger.warn(
-        'mute-callback-unavailable probe threw reading the part-roster bridge; skipping this round rather than taking the presence loop down with it',
-        error,
-      );
-      return;
-    }
+    // Row E (R30, round 6): `getRoster()`'s return is converted here too, not just at the
+    // `PartMuteSource` wire below — a hostile shape must not read as "roster captured" just because
+    // it happens to be non-`undefined`.
+    const roster = convertRoster(partRosterSource?.getRoster(), logger);
     if (roster !== undefined) {
       return;
     }
@@ -511,7 +570,9 @@ export function createUgInterop(
   const muteController = createPartMuteController(
     {
       setPartVolume: controls.setPartVolume,
-      getRoster: () => partRosterSource?.getRoster(),
+      // Row E (R30, round 6): converted here, at the wire — `part-mute.ts` receives a `Map` it can
+      // treat as its own, never the page's live object. See part-roster.ts's crossing enumeration.
+      getRoster: () => convertRoster(partRosterSource?.getRoster(), logger),
       expectOwnWrite: (part, volume) =>
         partRosterSource?.expectOwnWrite(part, volume),
       withdrawOwnWrite: (part, volume) =>
@@ -546,17 +607,24 @@ export function createUgInterop(
       controls.setPlayPositionByTime(seconds);
     },
     dispose() {
-      positionPollLoop.stop();
-      presenceLoop.stop(); // a leaked 2 s timer walking the vnode tree forever is worse than the bug it detects
-      rewindWatcher.reset();
-      transportListeners.clear();
-      positionListeners.clear();
-      failureListeners.clear();
-      muteController.restore(); // a mute outlives TabSpot's interest in it; dispose must not leave UG silently muted
-      muteController.dispose();
-      for (const unhook of unhooks) {
-        unhook();
-      }
+      // R27 (round 5): unhooking is the one step that must never be reachable only on the happy
+      // path — leaving TabSpot's wrappers on UG's WASM callback table after dispose() is worse than
+      // any single step above it failing. `runDisposeSteps` runs every step regardless of an earlier
+      // one throwing, so the unhook loop always runs even when it does not.
+      runDisposeSteps(
+        [
+          () => positionPollLoop.stop(),
+          () => presenceLoop.stop(), // a leaked 2 s timer walking the vnode tree forever is worse than the bug it detects
+          () => rewindWatcher.reset(),
+          () => transportListeners.clear(),
+          () => positionListeners.clear(),
+          () => failureListeners.clear(),
+          () => muteController.restore(), // a mute outlives TabSpot's interest in it; dispose must not leave UG silently muted
+          () => muteController.dispose(),
+          ...unhooks.map((unhook) => () => unhook()),
+        ],
+        logger,
+      );
     },
   };
 

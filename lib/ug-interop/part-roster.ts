@@ -1,3 +1,4 @@
+import type { Logger } from './logger.ts';
 import type { Unsubscribe } from './types.ts';
 
 /**
@@ -239,9 +240,11 @@ export function createPartRosterTracker(): PartRosterTracker {
       pendingOwnWrites.set(partIndex, queue);
     },
     withdrawOwnWrite(partIndex, volume) {
-      // Removes the LAST matching entry, not the first: this cancels the specific `expectOwnWrite`
-      // call that immediately preceded the write which just threw, leaving any earlier, still-live
-      // expectation for the same value (a legitimate outstanding echo from a prior write) untouched.
+      // lastIndexOf, not indexOf: intent is to cancel the specific expectOwnWrite call that
+      // immediately preceded the write which just threw. Inert in practice (round 4, N12,
+      // mutation-confirmed) — the queue holds bare numbers, so removing the first match and
+      // removing the last leave identical queues. Kept for the intent, not because it changes
+      // behaviour.
       const queue = pendingOwnWrites.get(partIndex);
       if (queue === undefined) {
         return;
@@ -323,6 +326,238 @@ export function isPartRosterBridge(value: unknown): value is PartRosterBridge {
     typeof candidate.withdrawOwnWrite === 'function' &&
     typeof candidate.onExternalChange === 'function'
   );
+}
+
+/**
+ * **The full crossing enumeration for `window.__tabspotPartRoster` (block 3F, round 6 — R30/R31/R32).**
+ * Every value that originates outside TabSpot is guarded or converted at the moment it crosses in,
+ * whether it arrives as a property read, a call result, a returned function, or an argument the page
+ * hands back into a callback TabSpot supplied:
+ *
+ *   A. the `window.__tabspotPartRoster` property read              — guarded (round 5, R28)
+ *   B. member reads during `isPartRosterBridge`'s shape check       — guarded (round 5, R28)
+ *   C. getRoster / expectOwnWrite / withdrawOwnWrite /
+ *      onExternalChange calls                                      — guarded (round 4, R26)
+ *   D. the `Unsubscribe` `onExternalChange` returns                 — guarded (round 5, R27)
+ *   E. the roster object `getRoster` returns                       — **converted** (round 6, R30)
+ *   F. the part/volume arguments `onExternalChange` passes to
+ *      its listener                                                — **converted** (round 6, N19)
+ *   G. `expectOwnWrite`/`withdrawOwnWrite` return values             — n/a, `void`, never read
+ *   H. `xtzApi` member reads in `getXtzApiControls`                  — clean (`create-ug-interop.ts`;
+ *      a throwing member getter is absorbed by `findXtzApi`'s scan, not attach-fatal)
+ *   I. `controls.setPartVolume` calls                                — guarded (R24, `part-mute.ts`)
+ *
+ * E and F were the whole open list; there is no J. **Why E and F are conversions, not guards, and the
+ * rest above are guards:** a guard catches a throw from the *call* and hands the untouched,
+ * page-produced *result* downstream, still live — the crossing recurs the instant downstream code reads
+ * one more member off that result (R30 was the fifth crossing found this way in two rounds). A
+ * **conversion** consumes the foreign value exactly once, at the boundary, and produces a plain value
+ * TabSpot owns outright — there is nothing left on the far side for a later reader to cross again.
+ * `convertRoster` below is row E's conversion; row F's is inline in `guardPartRosterBridge`'s
+ * `onExternalChange` wrapper.
+ *
+ * **Recorded limit (round 7, N24) — a page-supplied infinite iterator on row E hangs, not fails.** If
+ * `getRoster()` returns an object whose iterator never terminates, `convertRoster`'s `for…of` spins
+ * forever rather than degrading — no guard, timeout, or cap catches it. Accepted, not fixed: this
+ * predates the converter — `part-mute.ts` iterated the foreign roster directly before round 6 with the
+ * identical exposure, so row E's conversion did not introduce the hazard, only relocated it — and
+ * non-termination is not something the catch-and-convert boundary ever claimed to close (it degrades
+ * malformed *values*; an iterator that never yields a value to judge is a different failure entirely).
+ * A page that wants to hang itself already has cheaper ways to do it.
+ */
+
+/**
+ * Row E (R30, round 6). Converts `getRoster()`'s return — `unknown` the instant it crosses `window`
+ * (B2), whatever `guardPartRosterBridge`'s call-guard let through — into a `Map<number, number>`
+ * TabSpot owns outright, or `undefined`. The emptiness/shape check, the iteration, and the per-pair
+ * validation (`isSmallNonNegativeInteger`/`isUnitVolume` — the roster's own discriminators, same as
+ * `parseRosterJson`'s) all run inside **one `try`**: a non-iterable value, a throwing `Symbol.iterator`,
+ * an iterator yielding garbage, or a `Map` with a hostile `size` getter (never read here — iteration
+ * alone builds the result) all degrade to `undefined` with a diagnostic naming what was wrong, never a
+ * throw reaching `setSynthMuted`'s caller. Downstream (`part-mute.ts`) then holds a `Map` it — via this
+ * function — built itself; there is no reference to the page's object left to guard.
+ */
+export function convertRoster(
+  value: unknown,
+  logger: Logger,
+): Map<number, number> | undefined {
+  try {
+    if (value === undefined) {
+      return undefined;
+    }
+    const iteratorFn =
+      value === null
+        ? undefined
+        : (value as { [Symbol.iterator]?: unknown })[Symbol.iterator];
+    if (typeof iteratorFn !== 'function') {
+      logger.warn(
+        `getRoster() returned a value that is not iterable (got ${value === null ? 'null' : typeof value}); treating the roster as absent`,
+      );
+      return undefined;
+    }
+    const converted = new Map<number, number>();
+    for (const entry of value as Iterable<unknown>) {
+      if (
+        !Array.isArray(entry) ||
+        entry.length !== 2 ||
+        !isSmallNonNegativeInteger(entry[0]) ||
+        !isUnitVolume(entry[1])
+      ) {
+        logger.warn(
+          `getRoster() yielded an entry that is not a [part, volume] pair with a valid part index and a 0-1 volume (got ${JSON.stringify(entry)}); treating the roster as absent`,
+        );
+        return undefined;
+      }
+      converted.set(entry[0], entry[1]);
+    }
+    return converted;
+  } catch (error) {
+    logger.warn(
+      'getRoster() returned a value that could not be converted to a roster; treating the roster as absent',
+      error,
+    );
+    return undefined;
+  }
+}
+
+/**
+ * R26 (block 3F round 4): `isPartRosterBridge` validates the bridge's *shape*; it says nothing about
+ * whether calling one of its members actually behaves. A bridge crossing `window` is untrusted
+ * whatever wrote it (B2), and a hostile or merely buggy implementation can pass the shape check and
+ * still throw on use — round 3's fix put such a call inside a `catch` and a throwing
+ * `withdrawOwnWrite` aborted `mute()` mid-mix, silently.
+ *
+ * **R27/R28 (round 5): the unit of the boundary is every crossing, not every member.** Round 4 guarded
+ * calls *into* the bridge but trusted what came *back* from `onExternalChange` — the `Unsubscribe` it
+ * returns is the untrusted bridge's own code, and a throwing or non-function one made `dispose()`
+ * throw and skip the unhook loop (`create-ug-interop.ts`). `guardUnsubscribe`, below, wraps that
+ * returned value the same way a member call is wrapped: whatever it turns out to be, calling the
+ * guarded version can never throw and never fail to be a function. The window property read and the
+ * shape-validation member reads that happen *before* a bridge object even reaches this function are
+ * guarded separately, at `create-ug-interop.ts`'s `resolveRawPartRosterSource` — the earliest points
+ * those two crossings occur — using the same catch-log-safe-default shape as `guard` below.
+ *
+ * Hardened here, at the boundary `resolvePartRosterSource` (`create-ug-interop.ts`) resolves it at:
+ * every member is wrapped so a throw is caught, reported through `logger.warn` with a diagnostic
+ * naming which member threw, and the call returns the same safe default an absent bridge would have
+ * produced (no roster; the write neither registered nor withdrawn; a no-op unsubscribe). Every caller
+ * downstream of `resolvePartRosterSource` — `checkMuteCallbackAvailability`, `part-mute.ts` — then
+ * calls the bridge plainly; there is nothing left to defend against, so no bridge-specific
+ * `try`/`catch` belongs at those call sites.
+ *
+ * **N16 (round 5): rate-limited per member, once per episode.** A member that keeps throwing on every
+ * call (e.g. `getRoster`, polled every presence tick) would otherwise warn forever — matching
+ * `create-ug-interop.ts`'s own `muteCallbackNotified` pattern twelve lines from where it is used. Each
+ * member's `notified` flag resets the moment that member returns normally, so a bridge that recovers
+ * gets a fresh warning if it later starts throwing again.
+ */
+export function guardPartRosterBridge(
+  bridge: PartRosterBridge,
+  logger: Logger,
+): PartRosterBridge {
+  function guard<Args extends unknown[], Result>(
+    member: string,
+    fn: (...args: Args) => Result,
+    safeDefault: Result,
+  ): (...args: Args) => Result {
+    let notified = false;
+    return (...args: Args) => {
+      try {
+        const result = fn(...args);
+        notified = false;
+        return result;
+      } catch (error) {
+        if (!notified) {
+          notified = true;
+          logger.warn(
+            `window.__tabspotPartRoster.${member} threw; treating this call as though the bridge had returned its safe default instead (further ${member} throws this episode are not logged)`,
+            error,
+          );
+        }
+        return safeDefault;
+      }
+    };
+  }
+
+  return {
+    getRoster: guard('getRoster', () => bridge.getRoster(), undefined),
+    expectOwnWrite: guard(
+      'expectOwnWrite',
+      (part: number, volume: number) => bridge.expectOwnWrite(part, volume),
+      undefined,
+    ),
+    withdrawOwnWrite: guard(
+      'withdrawOwnWrite',
+      (part: number, volume: number) => bridge.withdrawOwnWrite(part, volume),
+      undefined,
+    ),
+    onExternalChange: guard(
+      'onExternalChange',
+      (listener: (partIndex: number, volume: number) => void) =>
+        guardUnsubscribe(
+          bridge.onExternalChange((partIndex, volume) => {
+            // Row F (N19, round 6): the page supplies these, so they are converted here, once, at
+            // the boundary — never left for `part-mute.ts`'s listener to re-check at use.
+            if (
+              !isSmallNonNegativeInteger(partIndex) ||
+              !isUnitVolume(volume)
+            ) {
+              // N21 (round 7): JSON.stringify itself can throw (BigInt, a throwing toJSON) on
+              // page-supplied values — the diagnostic-building code is a crossing too, and must
+              // degrade the same way the value check above does, not throw into the page's own
+              // call stack.
+              try {
+                logger.warn(
+                  `window.__tabspotPartRoster.onExternalChange fired with an invalid (part, volume) pair (got (${JSON.stringify(partIndex)}, ${JSON.stringify(volume)})); ignoring it rather than passing it on`,
+                );
+              } catch (error) {
+                logger.warn(
+                  'window.__tabspotPartRoster.onExternalChange fired with an invalid (part, volume) pair that could not be described; ignoring it rather than passing it on',
+                  error,
+                );
+              }
+              return;
+            }
+            listener(partIndex, volume);
+          }),
+          logger,
+        ),
+      () => {},
+    ),
+  };
+}
+
+/**
+ * R27 (round 5): the untrusted bridge's own code does not end at the call that returns an
+ * `Unsubscribe` — the returned function is itself a crossing, called bare from `part-mute.ts`'s
+ * `dispose()`. Wraps it so calling the result can never throw and a non-function return (a bridge that
+ * hands back `42` instead of a function) degrades to the same no-op a `guard`-wrapped call would
+ * default to, rather than throwing `TypeError: … is not a function` at the caller.
+ */
+function guardUnsubscribe(value: unknown, logger: Logger): Unsubscribe {
+  let notified = false;
+  return () => {
+    if (typeof value !== 'function') {
+      if (!notified) {
+        notified = true;
+        logger.warn(
+          `window.__tabspotPartRoster.onExternalChange returned a non-function Unsubscribe (got ${typeof value}); treating this call as a no-op`,
+        );
+      }
+      return;
+    }
+    try {
+      (value as Unsubscribe)();
+    } catch (error) {
+      if (!notified) {
+        notified = true;
+        logger.warn(
+          "window.__tabspotPartRoster.onExternalChange's returned Unsubscribe threw; treating this call as a no-op",
+          error,
+        );
+      }
+    }
+  };
 }
 
 declare global {
